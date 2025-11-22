@@ -32,13 +32,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 1. 用 SSH 从 GitLab clone mirror
           git clone --mirror "git@code.ihep.ac.cn:heris/bendis.git" repo.git
 
           cd repo.git
 
-          # 2. 加 GitHub 作为 push 目标
           git remote add github "https://x-access-token:${GITHUB_TOKEN}@github.com/albertc9/Bendis.git"
 
-          # 3. 把所有 refs（branches/tags）完整镜像到 GitHub
-          git push --mirror github
+          git push github --prune 'refs/tags/*:refs/tags/*'
+
+          git push github --prune 'refs/heads/*:refs/heads/*'
