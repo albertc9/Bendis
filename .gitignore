@@ -1,20 +1,16 @@
-# Old test directories (can be removed if not needed)
-input/
-output/
-log/
+*
+!.gitignore
 
-# Bender source (usually from git submodule)
-bender/
+!.github/
+!.github/**
 
-# Bendis build artifacts
+!bendis/
+!bendis/**
 bendis/target/
 
-# Note: bendis/Cargo.lock should be committed for reproducible builds
+!scripts/
+!scripts/**
 
-# Test directories
-test_*/
-
-# Workspace directories (for testing)
-bendis_workspace/
-
-Mechanism.md
+!CHANGELOG.md
+!LICENSE
+!README.md
