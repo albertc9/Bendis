@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.1 - 07-11-2026
+### Fixed
+- Show `bendis update --hard` in the root command help.
+- Use the Clap command definition for both `bendis --help` and the no-argument help output.
+- Make `--help` and `--version` independent of user configuration and network access.
+
+### Changed
+- Exclude legacy project-specific `.bendis/` files from the crates.io package.
+
 ## 0.5.0 - 07-11-2026
 ### Added
 - Add `bendis update --hard` for preparing and activating RTL through AegisRTL.

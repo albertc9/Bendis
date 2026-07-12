@@ -60,8 +60,8 @@ Update dependencies with:
 bendis update
 ```
 
-To prepare dependencies for RTL hardening and activate the resulting local RTL, place the
-`aegisrtl` repository next to the project root and run:
+With Bendis 0.5.1 or later, prepare dependencies for RTL hardening and activate the
+resulting local RTL by placing the `aegisrtl` repository next to the project root and running:
 
 ```bash
 bendis update --hard
