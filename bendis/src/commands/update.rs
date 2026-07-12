@@ -7,8 +7,9 @@ use std::process::{Command, Stdio};
 
 use crate::converter::format;
 use crate::utils::config::{self, BendisConfig};
+use super::hardening::{self, HardeningStatus};
 
-pub fn run(_hard: bool) -> Result<()> {
+pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
         // Migration was performed or user declined
@@ -69,7 +70,7 @@ pub fn run(_hard: bool) -> Result<()> {
     println!("  Checking for changes...");
     if needs_update {
         println!("  Detected changes, updating dependencies...");
-        cleanup_root_files(&root_dir)?;
+        cleanup_root_files(&root_dir, hard)?;
         run_bender_update_in_root()?;
     } else {
         println!("  No changes detected, skipping bender update");
@@ -82,8 +83,6 @@ pub fn run(_hard: bool) -> Result<()> {
     // Step 8: Verify
     verify_completion(&root_dir)?;
 
-    println!("Done");
-
     // Display gitignore warning if there was an issue
     if let Some(warning_msg) = gitignore_warning {
         eprintln!("\n{}", "warning:".yellow().bold());
@@ -93,6 +92,22 @@ pub fn run(_hard: bool) -> Result<()> {
         eprintln!("  To disable this check, set 'gitignore_check = 0' in: {}",
                   "bendis config".cyan());
     }
+
+    if hard {
+        println!("Preparing AegisRTL workspace...");
+        let result = hardening::run(&root_dir)?;
+        match result.status {
+            HardeningStatus::Completed => {
+                println!("Hardening completed. Changed RTL files: {}", result.changed_files.len());
+            }
+            HardeningStatus::Skipped => {
+                println!("Hardening skipped: aegisrtl/scripts/harden.sh was not found");
+            }
+        }
+        println!("Hardened RTL dependencies activated");
+    }
+
+    println!("Done");
 
     Ok(())
 }
@@ -173,7 +188,7 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_root_files(root_dir: &Path) -> Result<()> {
+fn cleanup_root_files(root_dir: &Path, preserve_bender_cache: bool) -> Result<()> {
     // Remove old Bender.lock if exists
     let old_lock = root_dir.join("Bender.lock");
     if old_lock.exists() {
@@ -183,7 +198,7 @@ fn cleanup_root_files(root_dir: &Path) -> Result<()> {
 
     // Remove old .bender/ directory if exists
     let old_bender_dir = root_dir.join(".bender");
-    if old_bender_dir.exists() {
+    if old_bender_dir.exists() && !preserve_bender_cache {
         fs::remove_dir_all(&old_bender_dir)
             .context("Failed to remove old .bender/ directory")?;
     }

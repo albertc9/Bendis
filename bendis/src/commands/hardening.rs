@@ -1,11 +1,11 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use sha2::{Digest, Sha256};
 
 const GENERATED_ENTRIES: &[&str] = &[
     ".bender",
@@ -42,10 +42,81 @@ pub struct HardeningResult {
     pub changed_files: Vec<String>,
 }
 
-pub fn execute_hardener(
-    aegis: &Path,
-    manifest: &EffectiveRtlManifest,
-) -> Result<HardeningResult> {
+pub fn run(root: &Path) -> Result<HardeningResult> {
+    run_with_bender(root, Path::new("bender"))
+}
+
+pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve project root: {}", root.display()))?;
+    let aegis = root
+        .parent()
+        .context("project root has no parent directory")?
+        .join("aegisrtl");
+
+    prepare_workspace(&root, &aegis)?;
+    run_command(
+        Command::new(bender).args(["-d", &aegis.to_string_lossy(), "update"]),
+        "bender update failed in AegisRTL",
+    )?;
+    if !aegis.join("Bender.lock").is_file() {
+        bail!("bender update did not create AegisRTL/Bender.lock");
+    }
+
+    let smoke = template_json(
+        bender,
+        &aegis,
+        &["-t", "rtl", "-t", "test", "-t", "rtl_sim"],
+    )?;
+    let fpga = template_json(bender, &aegis, &["-t", "fpga", "-t", "xilinx"])?;
+    let tcl = aegis.join("target/fpga/kcu105/tcl/run.tcl");
+    let manifest = build_manifest(&aegis, &smoke, &fpga, &tcl)?;
+    let result = execute_hardener(&aegis, &manifest)?;
+    activate_local_configs(&aegis, &root)?;
+
+    let build_config = root.join("build/questasim/.build-config");
+    if build_config.exists() {
+        fs::remove_file(&build_config)
+            .with_context(|| format!("failed to remove {}", build_config.display()))?;
+    }
+    let mut final_update = Command::new(bender);
+    final_update.args(["--local", "update"]).current_dir(&root);
+    run_command(
+        &mut final_update,
+        "local bender update failed in project root",
+    )?;
+    if !root.join("Bender.lock").is_file() {
+        bail!("local bender update did not create project Bender.lock");
+    }
+    Ok(result)
+}
+
+fn template_json(bender: &Path, aegis: &Path, targets: &[&str]) -> Result<String> {
+    let mut command = Command::new(bender);
+    command
+        .args(["-d", &aegis.to_string_lossy(), "script", "template-json"])
+        .args(targets);
+    let output = command
+        .output()
+        .context("failed to run bender script template-json")?;
+    if !output.status.success() {
+        bail!(
+            "bender script template-json failed; update Bender before using bendis update --hard"
+        );
+    }
+    String::from_utf8(output.stdout).context("bender template-json output is not UTF-8")
+}
+
+fn run_command(command: &mut Command, context: &str) -> Result<()> {
+    let status = command.status().with_context(|| context.to_string())?;
+    if !status.success() {
+        bail!("{context} with status {status}");
+    }
+    Ok(())
+}
+
+pub fn execute_hardener(aegis: &Path, manifest: &EffectiveRtlManifest) -> Result<HardeningResult> {
     let state_dir = aegis.join(".aegis");
     fs::create_dir_all(&state_dir)
         .with_context(|| format!("failed to create {}", state_dir.display()))?;
@@ -77,9 +148,7 @@ pub fn execute_hardener(
     }
     let changed_files = before_sources
         .iter()
-        .filter_map(|(path, hash)| {
-            (after_sources.get(path) != Some(hash)).then_some(path.clone())
-        })
+        .filter_map(|(path, hash)| (after_sources.get(path) != Some(hash)).then_some(path.clone()))
         .collect();
     let result = HardeningResult {
         status,
@@ -128,7 +197,11 @@ fn collect_package_manifests(
             }
             collect_package_manifests(base, &path, hashes)?;
         } else if path.file_name().and_then(|name| name.to_str()) == Some("Bender.yml") {
-            let relative = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            let relative = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             hashes.insert(relative, file_hash(&path)?);
         }
     }
@@ -136,8 +209,7 @@ fn collect_package_manifests(
 }
 
 fn file_hash(path: &Path) -> Result<String> {
-    let content = fs::read(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let content = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     Ok(format!("{:x}", Sha256::digest(content)))
 }
 
@@ -176,14 +248,19 @@ fn add_bender_inputs(
     json: &str,
     inputs: &mut BTreeMap<String, EffectiveInput>,
 ) -> Result<()> {
-    let script: BenderScript = serde_json::from_str(json)
-        .context("failed to parse bender template-json output")?;
+    let script: BenderScript =
+        serde_json::from_str(json).context("failed to parse bender template-json output")?;
     for group in script.srcs {
         let is_test = group.metadata.to_ascii_lowercase().contains("target(test");
         for file in group.files {
             let path = relative_to_aegis(aegis, &file)?;
             let candidate = is_hdl(&path) && !is_test;
-            insert_input(inputs, path, if is_test { "testbench" } else { "design" }, candidate);
+            insert_input(
+                inputs,
+                path,
+                if is_test { "testbench" } else { "design" },
+                candidate,
+            );
         }
     }
     Ok(())
@@ -215,7 +292,9 @@ fn add_kcu105_inputs(
         if fields.first() != Some(&"add_files") && fields.first() != Some(&"import_ip") {
             continue;
         }
-        let Some(raw_path) = fields.last() else { continue };
+        let Some(raw_path) = fields.last() else {
+            continue;
+        };
         let resolved = resolve_tcl_path(kcu_dir, raw_path, &variables)?;
         let path = relative_to_aegis(aegis, &resolved)?;
         let candidate = is_hdl(&path);
@@ -225,11 +304,7 @@ fn add_kcu105_inputs(
     Ok(())
 }
 
-fn resolve_tcl_path(
-    base: &Path,
-    value: &str,
-    variables: &BTreeMap<&str, &str>,
-) -> Result<PathBuf> {
+fn resolve_tcl_path(base: &Path, value: &str, variables: &BTreeMap<&str, &str>) -> Result<PathBuf> {
     if let Some(rest) = value.strip_prefix('$') {
         let (name, suffix) = rest.split_once('/').unwrap_or((rest, ""));
         let root = variables
@@ -247,9 +322,9 @@ fn relative_to_aegis(aegis: &Path, path: &Path) -> Result<String> {
     } else {
         aegis.join(path)
     };
-    let relative = absolute.strip_prefix(aegis).with_context(|| {
-        format!("source path is outside AegisRTL: {}", absolute.display())
-    })?;
+    let relative = absolute
+        .strip_prefix(aegis)
+        .with_context(|| format!("source path is outside AegisRTL: {}", absolute.display()))?;
     Ok(relative.to_string_lossy().replace('\\', "/"))
 }
 
@@ -392,8 +467,12 @@ fn lock_sources(lock: &Value) -> Result<(BTreeMap<String, String>, BTreeSet<Stri
     let mut local_dirs = BTreeSet::from(["hw".to_string(), "target".to_string()]);
     if let Some(packages) = lock.get("packages").and_then(Value::as_mapping) {
         for (name, package) in packages {
-            let name = name.as_str().context("invalid package name in Bender.lock")?;
-            let source = package.get("source").context("package source missing in Bender.lock")?;
+            let name = name
+                .as_str()
+                .context("invalid package name in Bender.lock")?;
+            let source = package
+                .get("source")
+                .context("package source missing in Bender.lock")?;
             if let Some(url) = source.get("Git").and_then(Value::as_str) {
                 git_urls.insert(name.to_string(), url.to_string());
             } else if let Some(path) = source.get("Path").and_then(Value::as_str) {
@@ -414,7 +493,9 @@ fn rewrite_dependency_section(
         return Ok(());
     };
     for specification in dependencies.values_mut() {
-        let Some(mapping) = specification.as_mapping_mut() else { continue };
+        let Some(mapping) = specification.as_mapping_mut() else {
+            continue;
+        };
         let git_key = Value::String("git".to_string());
         let path_key = Value::String("path".to_string());
         let replacement = if let Some(url) = mapping.get(&git_key).and_then(Value::as_str) {
@@ -449,11 +530,9 @@ fn rewrite_root_paths(document: &mut Value, local_dirs: &BTreeSet<String>, prefi
 fn rewrite_path_values(value: &mut Value, local_dirs: &BTreeSet<String>, prefix: &str) {
     match value {
         Value::String(path) => {
-            if let Some(first) = Path::new(path).components().next() {
-                if let Component::Normal(name) = first {
-                    if local_dirs.contains(name.to_string_lossy().as_ref()) {
-                        *path = format!("{prefix}/{path}");
-                    }
+            if let Some(Component::Normal(name)) = Path::new(path).components().next() {
+                if local_dirs.contains(name.to_string_lossy().as_ref()) {
+                    *path = format!("{prefix}/{path}");
                 }
             }
         }
@@ -510,8 +589,7 @@ fn remove_generated_entry(aegis: &Path, name: &str) -> Result<()> {
         fs::remove_dir_all(&path)
             .with_context(|| format!("failed to remove {}", path.display()))?;
     } else if path.exists() {
-        fs::remove_file(&path)
-            .with_context(|| format!("failed to remove {}", path.display()))?;
+        fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
     }
     Ok(())
 }
@@ -530,8 +608,8 @@ fn copy_file(source: &Path, destination: &Path) -> Result<()> {
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)
         .with_context(|| format!("failed to create {}", destination.display()))?;
-    for entry in fs::read_dir(source)
-        .with_context(|| format!("failed to read {}", source.display()))?
+    for entry in
+        fs::read_dir(source).with_context(|| format!("failed to read {}", source.display()))?
     {
         let entry = entry?;
         let source_path = entry.path();
@@ -547,7 +625,10 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{activate_local_configs, build_manifest, execute_hardener, prepare_workspace, HardeningStatus};
+    use super::{
+        activate_local_configs, build_manifest, execute_hardener, prepare_workspace,
+        run_with_bender, HardeningStatus,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -589,7 +670,10 @@ mod tests {
         let copied = prepare_workspace(&root, &aegis).unwrap();
 
         assert_eq!(copied, vec!["hw", "sw", "target"]);
-        assert_eq!(fs::read_to_string(aegis.join("hw/rtl/core.sv")).unwrap(), "module core; endmodule\n");
+        assert_eq!(
+            fs::read_to_string(aegis.join("hw/rtl/core.sv")).unwrap(),
+            "module core; endmodule\n"
+        );
         assert!(aegis.join("target/sim/tb.sv").is_file());
         assert!(aegis.join("sw/runtime/start.S").is_file());
         assert!(aegis.join("scripts/harden.sh").is_file());
@@ -622,13 +706,29 @@ mod tests {
             serde_json::to_string(&tb).unwrap()
         );
 
-        let manifest = build_manifest(&aegis, &smoke, "{\"srcs\":[]}", &kcu.join("tcl/run.tcl")).unwrap();
+        let manifest =
+            build_manifest(&aegis, &smoke, "{\"srcs\":[]}", &kcu.join("tcl/run.tcl")).unwrap();
 
-        assert!(manifest.inputs.iter().any(|input| input.path.ends_with("core/rtl/core.sv") && input.candidate));
-        assert!(manifest.inputs.iter().any(|input| input.path == "target/sim/tb.sv" && !input.candidate));
-        assert!(manifest.inputs.iter().any(|input| input.path == "target/fpga/kcu105/rtl/top.v" && input.candidate));
-        assert!(manifest.inputs.iter().any(|input| input.path.ends_with("clock.xci") && !input.candidate));
-        assert!(manifest.inputs.iter().any(|input| input.path.ends_with("kcu105.xdc") && !input.candidate));
+        assert!(manifest
+            .inputs
+            .iter()
+            .any(|input| input.path.ends_with("core/rtl/core.sv") && input.candidate));
+        assert!(manifest
+            .inputs
+            .iter()
+            .any(|input| input.path == "target/sim/tb.sv" && !input.candidate));
+        assert!(manifest
+            .inputs
+            .iter()
+            .any(|input| input.path == "target/fpga/kcu105/rtl/top.v" && input.candidate));
+        assert!(manifest
+            .inputs
+            .iter()
+            .any(|input| input.path.ends_with("clock.xci") && !input.candidate));
+        assert!(manifest
+            .inputs
+            .iter()
+            .any(|input| input.path.ends_with("kcu105.xdc") && !input.candidate));
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -704,6 +804,73 @@ mod tests {
         assert!(root_bender.contains("../aegisrtl/hw/top.sv"));
         assert!(root_override.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
         assert!(aegis.join(".aegis/source-Bender.lock").is_file());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_update_orchestrates_bender_without_network_in_the_final_step() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("orchestration");
+        let root = base.join("heris-soc");
+        let aegis = base.join("aegisrtl");
+        let bin = base.join("fake-bender");
+        let log = base.join("bender.log");
+        fs::create_dir_all(root.join("hw")).unwrap();
+        fs::create_dir_all(root.join("target/fpga/kcu105/tcl")).unwrap();
+        fs::create_dir_all(root.join("build/questasim")).unwrap();
+        fs::create_dir_all(&aegis).unwrap();
+        fs::write(root.join("hw/core.sv"), "module core; endmodule\n").unwrap();
+        fs::write(
+            root.join("target/fpga/kcu105/tcl/run.tcl"),
+            "set FPGA_RTL rtl\n",
+        )
+        .unwrap();
+        fs::write(root.join("build/questasim/.build-config"), "old\n").unwrap();
+        fs::write(root.join("Bender.yml"), "package:\n  name: root\ndependencies:\n  core: { git: 'ssh://ihep/core.git', rev: abc }\nsources:\n  - hw/core.sv\n").unwrap();
+        fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(
+            root.join("Bender.lock"),
+            "packages:\n  core:\n    revision: abc\n    source:\n      Git: ssh://ihep/core.git\n",
+        )
+        .unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = "-d" ] && [ "$3" = "update" ]; then
+  mkdir -p "$2/.bender/git/checkouts/core-abcd/rtl"
+  printf 'package:\n  name: core\n' > "$2/.bender/git/checkouts/core-abcd/Bender.yml"
+  cp "$2/hw/core.sv" "$2/.bender/git/checkouts/core-abcd/rtl/core.sv"
+  printf 'packages:\n  core:\n    revision: abc\n    source:\n      Git: ssh://ihep/core.git\n' > "$2/Bender.lock"
+elif [ "$1" = "-d" ] && [ "$3" = "script" ]; then
+  printf '{{"srcs":[{{"files":["%s/.bender/git/checkouts/core-abcd/rtl/core.sv"],"metadata":"Package(core) Target(rtl)"}}]}}\n' "$2"
+elif [ "$1" = "--local" ] && [ "$2" = "update" ]; then
+  printf 'packages: {{}}\n' > Bender.lock
+else
+  exit 2
+fi
+"#,
+            log.display()
+        );
+        fs::write(&bin, script).unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        let result = run_with_bender(&root, &bin).unwrap();
+
+        assert_eq!(result.status, HardeningStatus::Skipped);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("script template-json -t rtl -t test -t rtl_sim"));
+        assert!(calls.contains("script template-json -t fpga -t xilinx"));
+        assert!(calls.lines().last().unwrap().starts_with("--local update"));
+        assert!(!root.join("build/questasim/.build-config").exists());
+        assert!(fs::read_to_string(root.join("Bender.yml"))
+            .unwrap()
+            .contains("../aegisrtl/.bender"));
 
         fs::remove_dir_all(base).unwrap();
     }
