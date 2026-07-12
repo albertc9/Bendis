@@ -51,7 +51,7 @@ pub fn run() -> Result<()> {
     config::copy_root_dirs_to_bendis_workspace()?;
 
     // Step 2: Run bender update in bendis_workspace directory
-    println!("  Preparing cache files...");
+    println!("  Preparing cache files (it may take long)...");
     run_bender_update_in_bendis(&bendis_dir, cfg.silent_mode == 1)?;
 
     // Step 3: Run format converter
