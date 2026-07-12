@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.3 - 07-11-2026
+### Fixed
+- Match locked package names and checkout package names without ASCII case differences.
+
 ## 0.5.2 - 07-11-2026
 ### Fixed
 - Accept both plain paths and source annotation objects in Bender `template-json` output.

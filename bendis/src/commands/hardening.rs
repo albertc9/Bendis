@@ -450,7 +450,7 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
     let mut git_paths = BTreeMap::new();
     for (package, url) in git_urls {
         let checkout = checkout_paths
-            .get(&package)
+            .get(&package.to_ascii_lowercase())
             .with_context(|| format!("no checkout found for locked package {package}"))?;
         git_paths.insert(url, format!("{prefix}/{checkout}"));
     }
@@ -547,7 +547,10 @@ fn checkout_paths_by_package(aegis: &Path) -> Result<BTreeMap<String, String>> {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if packages.insert(name.to_string(), relative).is_some() {
+        if packages
+            .insert(name.to_ascii_lowercase(), relative)
+            .is_some()
+        {
             bail!("multiple checkouts found for package {name}");
         }
     }
@@ -871,7 +874,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&checkout).unwrap();
         fs::create_dir_all(aegis.join("hw/local")).unwrap();
-        fs::write(checkout.join("Bender.yml"), "package:\n  name: core\n").unwrap();
+        fs::write(checkout.join("Bender.yml"), "package:\n  name: Core\n").unwrap();
         fs::write(
             aegis.join("Bender.lock"),
             "packages:\n  core:\n    revision: abc\n    source:\n      Git: ssh://ihep/core.git\n  local:\n    source:\n      Path: hw/local\n",
