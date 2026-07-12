@@ -51,7 +51,11 @@ enum Commands {
     /// Initialize bendis project structure
     Init,
     /// Update dependencies with URL conversion
-    Update,
+    Update {
+        /// Prepare and activate RTL through AegisRTL after updating dependencies
+        #[arg(long)]
+        hard: bool,
+    },
     /// Edit bendis configuration file
     Config,
 }
@@ -111,8 +115,8 @@ fn main() -> Result<()> {
         Some(Commands::Init) => {
             commands::init::run()?;
         }
-        Some(Commands::Update) => {
-            commands::update::run()?;
+        Some(Commands::Update { hard }) => {
+            commands::update::run(hard)?;
         }
         Some(Commands::Config) => {
             commands::config::run()?;
@@ -138,4 +142,18 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn update_accepts_hard_flag() {
+        let cli = Cli::try_parse_from(["bendis", "update", "--hard"])
+            .expect("update --hard should be accepted");
+
+        assert!(matches!(cli.command, Some(Commands::Update { hard: true })));
+    }
 }

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use crate::converter::format;
 use crate::utils::config::{self, BendisConfig};
 
-pub fn run() -> Result<()> {
+pub fn run(_hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
         // Migration was performed or user declined
