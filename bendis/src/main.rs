@@ -3,7 +3,7 @@ mod converter;
 mod utils;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use colored::Colorize;
 use utils::config::BendisConfig;
 use utils::welcome;
@@ -37,6 +37,7 @@ fn check_and_handle_updates(current_version: &str) -> Result<()> {
 #[command(name = "bendis")]
 #[command(about = "A wrapper and patch tool for Bender to work better in Heris project", long_about = None)]
 #[command(version = VERSION)]
+#[command(after_help = "Hardening:\n  bendis update --hard    Prepare and activate RTL through AegisRTL\n\nOther Bender commands are passed through by Bendis.")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -126,17 +127,8 @@ fn main() -> Result<()> {
             if !cli.args.is_empty() {
                 commands::passthrough::run(&cli.args)?;
             } else {
-                // No command, show help
-                println!("{}", "Bendis - Bender Pro for Heris project".bold().green());
-                println!("\nUsage: bendis <COMMAND>");
-                println!("\nCommands:");
-                println!("  init     Initialize bendis project structure");
-                println!("  update   Update dependencies with URL conversion");
-                println!("  config   Edit bendis configuration file");
-                println!("  <other>  Pass through to bender");
-                println!("\nOptions:");
-                println!("  -h, --help     Print help");
-                println!("  -v, --version  Print version");
+                Cli::command().print_help()?;
+                println!();
             }
         }
     }
@@ -147,7 +139,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Cli, Commands};
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn update_accepts_hard_flag() {
@@ -155,5 +147,24 @@ mod tests {
             .expect("update --hard should be accepted");
 
         assert!(matches!(cli.command, Some(Commands::Update { hard: true })));
+    }
+
+    #[test]
+    fn root_help_mentions_hard_update_command() {
+        let help = Cli::command().render_long_help().to_string();
+
+        assert!(help.contains("bendis update --hard"));
+    }
+
+    #[test]
+    fn update_help_describes_hard_flag() {
+        let command = Cli::command();
+        let update = command
+            .find_subcommand("update")
+            .expect("update subcommand should exist");
+        let help = update.clone().render_long_help().to_string();
+
+        assert!(help.contains("--hard"));
+        assert!(help.contains("AegisRTL"));
     }
 }
