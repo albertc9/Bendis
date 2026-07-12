@@ -5,9 +5,9 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
 use crate::utils::config::{self, BendisConfig};
-use super::hardening::{self, HardeningStatus};
 
 pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
@@ -49,6 +49,9 @@ pub fn run(hard: bool) -> Result<()> {
     // Step 1: Copy hw/ and target/ directories from root to bendis_workspace/
     println!("  Syncing hw/ and target/ directories to bendis_workspace/...");
     config::copy_root_dirs_to_bendis_workspace()?;
+
+    // Restore the authoritative workspace override before Bender searches parent configs.
+    restore_root_override_for_workspace_update(&bendis_dir, &root_dir)?;
 
     // Step 2: Run bender update in bendis_workspace directory
     println!("  Preparing cache files (it may take long)...");
@@ -92,8 +95,10 @@ pub fn run(hard: bool) -> Result<()> {
         eprintln!("  {}", warning_msg);
         eprintln!("  Some files in bendis_workspace/ may be tracked by git unexpectedly.");
         eprintln!("  Please review bendis_workspace/.gitignore and ensure it contains the required entries.");
-        eprintln!("  To disable this check, set 'gitignore_check = 0' in: {}",
-                  "bendis config".cyan());
+        eprintln!(
+            "  To disable this check, set 'gitignore_check = 0' in: {}",
+            "bendis config".cyan()
+        );
     }
 
     if hard {
@@ -101,7 +106,10 @@ pub fn run(hard: bool) -> Result<()> {
         let result = hardening::run(&root_dir)?;
         match result.status {
             HardeningStatus::Completed => {
-                println!("Hardening completed. Changed RTL files: {}", result.changed_files.len());
+                println!(
+                    "Hardening completed. Changed RTL files: {}",
+                    result.changed_files.len()
+                );
             }
             HardeningStatus::Skipped => {
                 println!("Hardening skipped: aegisrtl/scripts/harden.sh was not found");
@@ -115,6 +123,16 @@ pub fn run(hard: bool) -> Result<()> {
     Ok(())
 }
 
+fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path) -> Result<()> {
+    let source = bendis_dir.join(".bender.yml");
+    if !source.is_file() {
+        bail!("error: bendis_workspace/.bender.yml not found");
+    }
+    fs::copy(&source, root_dir.join(".bender.yml"))
+        .context("Failed to restore root .bender.yml from bendis_workspace")?;
+    Ok(())
+}
+
 fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     let mut cmd = Command::new("bender");
     cmd.args(&["-d", "./bendis_workspace", "update"]);
@@ -123,7 +141,8 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
 
     // Capture stdout and stderr
@@ -154,12 +173,14 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
         line.clear();
     }
 
-    let status = child.wait()
-        .context("Failed to wait for bender process")?;
+    let status = child.wait().context("Failed to wait for bender process")?;
 
     if !status.success() {
         // Always display full log on error, regardless of silent mode
-        eprintln!("\n{}", "Error: bender update failed in bendis_workspace/".red());
+        eprintln!(
+            "\n{}",
+            "Error: bender update failed in bendis_workspace/".red()
+        );
         eprintln!("\nCommand output:");
         for log_line in &log_buffer {
             eprint!("{}", log_line);
@@ -167,14 +188,17 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
 
         // Check for specific fetch/version error pattern
         let has_fetch_error = log_buffer.iter().any(|line| {
-            line.contains("Fetching Dependency") &&
-            line.contains("cannot satisfy requirement") &&
-            line.contains("may need fetch")
+            line.contains("Fetching Dependency")
+                && line.contains("cannot satisfy requirement")
+                && line.contains("may need fetch")
         });
 
         if has_fetch_error {
             eprintln!("\n{}", "Possible solution:".yellow());
-            eprintln!("  1. Delete {} directory", "bendis_workspace/.bender/".cyan());
+            eprintln!(
+                "  1. Delete {} directory",
+                "bendis_workspace/.bender/".cyan()
+            );
             eprintln!("  2. Check your internet connection");
             eprintln!("  3. Run {} again", "bendis update".cyan());
         }
@@ -195,15 +219,13 @@ fn cleanup_root_files(root_dir: &Path, preserve_bender_cache: bool) -> Result<()
     // Remove old Bender.lock if exists
     let old_lock = root_dir.join("Bender.lock");
     if old_lock.exists() {
-        fs::remove_file(&old_lock)
-            .context("Failed to remove old Bender.lock")?;
+        fs::remove_file(&old_lock).context("Failed to remove old Bender.lock")?;
     }
 
     // Remove old .bender/ directory if exists
     let old_bender_dir = root_dir.join(".bender");
     if old_bender_dir.exists() && !preserve_bender_cache {
-        fs::remove_dir_all(&old_bender_dir)
-            .context("Failed to remove old .bender/ directory")?;
+        fs::remove_dir_all(&old_bender_dir).context("Failed to remove old .bender/ directory")?;
     }
 
     Ok(())
@@ -217,7 +239,8 @@ fn run_bender_update_in_root() -> Result<()> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .context("Failed to run bender in root directory")?;
 
     // Capture stdout and stderr
@@ -244,12 +267,14 @@ fn run_bender_update_in_root() -> Result<()> {
         line.clear();
     }
 
-    let status = child.wait()
-        .context("Failed to wait for bender process")?;
+    let status = child.wait().context("Failed to wait for bender process")?;
 
     if !status.success() {
         // Display simple error message with full log
-        eprintln!("\n{}", "Error: bender update failed in root directory".red());
+        eprintln!(
+            "\n{}",
+            "Error: bender update failed in root directory".red()
+        );
         eprintln!("\nCommand output:");
         for log_line in &log_buffer {
             eprint!("{}", log_line);
@@ -257,9 +282,9 @@ fn run_bender_update_in_root() -> Result<()> {
 
         // Check for specific fetch/version error pattern
         let has_fetch_error = log_buffer.iter().any(|line| {
-            line.contains("Fetching Dependency") &&
-            line.contains("cannot satisfy requirement") &&
-            line.contains("may need fetch")
+            line.contains("Fetching Dependency")
+                && line.contains("cannot satisfy requirement")
+                && line.contains("may need fetch")
         });
 
         if has_fetch_error {
@@ -309,8 +334,48 @@ fn verify_completion(root_dir: &Path) -> Result<()> {
     }
 
     if !missing.is_empty() {
-        bail!("error: verification failed, missing: {}", missing.join(", "));
+        bail!(
+            "error: verification failed, missing: {}",
+            missing.join(", ")
+        );
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restore_root_override_for_workspace_update;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn workspace_update_restores_root_override_before_running_bender() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-restore-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            root.join(".bender.yml"),
+            "overrides:\n  core: { path: '../aegisrtl/core' }\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".bender.yml"),
+            "overrides:\n  core: { git: 'ssh://ihep/core.git', rev: abc }\n",
+        )
+        .unwrap();
+
+        restore_root_override_for_workspace_update(&workspace, &root).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join(".bender.yml")).unwrap(),
+            fs::read_to_string(workspace.join(".bender.yml")).unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }
