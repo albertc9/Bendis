@@ -325,7 +325,7 @@ fn update_bender_yml_overrides(
 pub fn convert(
     bendis_dir: &Path,
     root_dir: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     // Read input files
     let lock_path = bendis_dir.join("Bender.lock");
     let yml_path = bendis_dir.join("Bender.yml");
@@ -354,17 +354,46 @@ pub fn convert(
     // Find missing dependencies
     let missing_deps = find_missing_dependencies(&lock_deps, &yml_deps, &existing_overrides);
 
-    // Copy Bender.yml to root
-    fs::copy(&yml_path, root_dir.join("Bender.yml"))
-        .context("Failed to copy Bender.yml to root")?;
-
     // Update .bender.yml
     let updated_bender_yml = update_bender_yml_overrides(&bender_yml_text, &existing_overrides, &missing_deps);
 
-    // Write to root
+    let root_yml_path = root_dir.join("Bender.yml");
     let output_path = root_dir.join(".bender.yml");
+    let changed = fs::read_to_string(&root_yml_path).ok().as_deref() != Some(&yml_content)
+        || fs::read_to_string(&output_path).ok().as_deref() != Some(&updated_bender_yml);
+
+    fs::write(&root_yml_path, &yml_content)
+        .context("Failed to copy Bender.yml to root")?;
+
+    // Write to root
     fs::write(&output_path, updated_bender_yml)
         .context("Failed to write .bender.yml to root")?;
 
-    Ok(())
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::convert;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn convert_reports_when_hard_config_is_replaced() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-convert-{nonce}"));
+        let workspace = base.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("Bender.yml"), "dependencies: {}\n").unwrap();
+        fs::write(workspace.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(workspace.join("Bender.lock"), "packages: {}\n").unwrap();
+        fs::write(base.join("Bender.yml"), "dependencies:\n  core: { path: '../aegisrtl/core' }\n").unwrap();
+        fs::write(base.join(".bender.yml"), "overrides:\n  core: { path: '../aegisrtl/core' }\n").unwrap();
+
+        assert!(convert(&workspace, &base).unwrap());
+        assert!(!convert(&workspace, &base).unwrap());
+
+        fs::remove_dir_all(base).unwrap();
+    }
 }

@@ -9,7 +9,7 @@
 
 A patch tool for Bender to work better in the HERIS project.
 
-> Author: Albert L. Cheung, IHEP 
+> Author: Albert L. ZHANG, IHEP 
 > 
 > Email: albert.cheung@cern.ch
 ---
@@ -59,6 +59,17 @@ Update dependencies with:
 ```bash
 bendis update
 ```
+
+With Bendis 0.5.1 or later, prepare dependencies for RTL hardening and activate the
+resulting local RTL by placing the `aegisrtl` repository next to the project root and running:
+
+```bash
+bendis update --hard
+```
+
+Hard mode requires a Bender version with `script template-json` support. If
+`../aegisrtl/scripts/harden.sh` is missing, Bendis reports that hardening was skipped and
+activates the local unmodified RTL.
 
 #### Other commands
 

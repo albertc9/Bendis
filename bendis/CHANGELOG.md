@@ -4,7 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-## 0.4.0 - 2025-11-22
+## 0.5.1 - 07-11-2026
+### Fixed
+- Show `bendis update --hard` in the root command help.
+- Use the Clap command definition for both `bendis --help` and the no-argument help output.
+- Make `--help` and `--version` independent of user configuration and network access.
+
+### Changed
+- Exclude legacy project-specific `.bendis/` files from the crates.io package.
+
+## 0.5.0 - 07-11-2026
+### Added
+- Add `bendis update --hard` for preparing and activating RTL through AegisRTL.
+- Add RTL manifests, source metadata, and a placeholder hardening script for integration testing.
+
+### Changed
+- Update the package version to 0.5.0.
+- Allow normal `bendis update` to restore the standard dependency configuration after hard mode.
+
+## 0.4.0 - 11-22-2025
 ### Fixed
 
 ### Added
@@ -15,7 +33,7 @@ All notable changes to this project will be documented in this file.
 - Now the workspace for rtl code only for the target module is in root directory, not in `bendis_workspace`.
 - Changed function `copy_root_dirs_to_bendis_workspace()`, `ensure_bendis_workspace_gitignore_entries()`, and `ensure_root_gitignore_excludes_hw_target()`.
 
-## 0.3.0 - 2025-11-19
+## 0.3.0 - 11-19-2025
 ### Fixed
 
 ### Added
@@ -24,22 +42,22 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - Workspace from `bendis` to `bendis_workspace`.
 
-## 0.2.5 - 2025-11-17
+## 0.2.5 - 11-17-2025
 
-## 0.2.4 - 2025-11-16
+## 0.2.4 - 11-16-2025
 
-## 0.2.3 - 2025-11-16
+## 0.2.3 - 11-16-2025
 
-## 0.2.2 - 2025-11-16
+## 0.2.2 - 11-16-2025
 
-## 0.2.1 - 2025-11-15
+## 0.2.1 - 11-15-2025
 
-## 0.2.0 - 2025-11-15
+## 0.2.0 - 11-15-2025
 
-## 0.1.1 - 2025-11-15
+## 0.1.1 - 11-15-2025
 
-## 0.1.0 - 2025-11-15
+## 0.1.0 - 11-15-2025
 
-## 0.0.0 - 2025-11-15
+## 0.0.0 - 11-15-2025
 ### Added
 - First commit.
