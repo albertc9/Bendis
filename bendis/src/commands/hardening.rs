@@ -312,6 +312,165 @@ pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
     Ok(local_dirs.into_iter().collect())
 }
 
+pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
+    let lock_path = aegis.join("Bender.lock");
+    let lock_content = fs::read_to_string(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let lock: Value = serde_yaml::from_str(&lock_content)
+        .with_context(|| format!("failed to parse {}", lock_path.display()))?;
+    let state_dir = aegis.join(".aegis");
+    fs::create_dir_all(&state_dir)
+        .with_context(|| format!("failed to create {}", state_dir.display()))?;
+    fs::write(state_dir.join("source-Bender.lock"), &lock_content)
+        .context("failed to preserve source Bender.lock")?;
+
+    let checkout_paths = checkout_paths_by_package(aegis)?;
+    let (git_urls, local_dirs) = lock_sources(&lock)?;
+    let prefix = format!(
+        "../{}",
+        aegis
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid AegisRTL directory name")?
+    );
+    let mut git_paths = BTreeMap::new();
+    for (package, url) in git_urls {
+        let checkout = checkout_paths
+            .get(&package)
+            .with_context(|| format!("no checkout found for locked package {package}"))?;
+        git_paths.insert(url, format!("{prefix}/{checkout}"));
+    }
+
+    let bender_path = aegis.join("Bender.yml");
+    let override_path = aegis.join(".bender.yml");
+    let mut bender: Value = serde_yaml::from_str(&fs::read_to_string(&bender_path)?)?;
+    let mut overrides: Value = serde_yaml::from_str(&fs::read_to_string(&override_path)?)?;
+    rewrite_dependency_section(&mut bender, "dependencies", &git_paths, &prefix)?;
+    rewrite_dependency_section(&mut overrides, "overrides", &git_paths, &prefix)?;
+    rewrite_root_paths(&mut bender, &local_dirs, &prefix);
+
+    let bender_output = serde_yaml::to_string(&bender)?;
+    let override_output = serde_yaml::to_string(&overrides)?;
+    fs::write(&bender_path, &bender_output)?;
+    fs::write(&override_path, &override_output)?;
+    fs::write(root.join("Bender.yml"), bender_output)?;
+    fs::write(root.join(".bender.yml"), override_output)?;
+    Ok(())
+}
+
+fn checkout_paths_by_package(aegis: &Path) -> Result<BTreeMap<String, String>> {
+    let checkouts = aegis.join(".bender/git/checkouts");
+    let mut packages = BTreeMap::new();
+    for entry in fs::read_dir(&checkouts)
+        .with_context(|| format!("failed to read {}", checkouts.display()))?
+    {
+        let path = entry?.path();
+        let manifest = path.join("Bender.yml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let yaml: Value = serde_yaml::from_str(&fs::read_to_string(&manifest)?)?;
+        let name = yaml
+            .get("package")
+            .and_then(|value| value.get("name"))
+            .and_then(Value::as_str)
+            .with_context(|| format!("package name missing in {}", manifest.display()))?;
+        let relative = path
+            .strip_prefix(aegis)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if packages.insert(name.to_string(), relative).is_some() {
+            bail!("multiple checkouts found for package {name}");
+        }
+    }
+    Ok(packages)
+}
+
+fn lock_sources(lock: &Value) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    let mut git_urls = BTreeMap::new();
+    let mut local_dirs = BTreeSet::from(["hw".to_string(), "target".to_string()]);
+    if let Some(packages) = lock.get("packages").and_then(Value::as_mapping) {
+        for (name, package) in packages {
+            let name = name.as_str().context("invalid package name in Bender.lock")?;
+            let source = package.get("source").context("package source missing in Bender.lock")?;
+            if let Some(url) = source.get("Git").and_then(Value::as_str) {
+                git_urls.insert(name.to_string(), url.to_string());
+            } else if let Some(path) = source.get("Path").and_then(Value::as_str) {
+                local_dirs.insert(top_level_directory(path)?);
+            }
+        }
+    }
+    Ok((git_urls, local_dirs))
+}
+
+fn rewrite_dependency_section(
+    document: &mut Value,
+    section: &str,
+    git_paths: &BTreeMap<String, String>,
+    prefix: &str,
+) -> Result<()> {
+    let Some(dependencies) = document.get_mut(section).and_then(Value::as_mapping_mut) else {
+        return Ok(());
+    };
+    for specification in dependencies.values_mut() {
+        let Some(mapping) = specification.as_mapping_mut() else { continue };
+        let git_key = Value::String("git".to_string());
+        let path_key = Value::String("path".to_string());
+        let replacement = if let Some(url) = mapping.get(&git_key).and_then(Value::as_str) {
+            Some(
+                git_paths
+                    .get(url)
+                    .with_context(|| format!("no locked package found for Git dependency {url}"))?
+                    .clone(),
+            )
+        } else {
+            mapping
+                .get(&path_key)
+                .and_then(Value::as_str)
+                .map(|path| format!("{prefix}/{path}"))
+        };
+        if let Some(path) = replacement {
+            mapping.clear();
+            mapping.insert(path_key, Value::String(path));
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_root_paths(document: &mut Value, local_dirs: &BTreeSet<String>, prefix: &str) {
+    for key in ["sources", "export_include_dirs"] {
+        if let Some(value) = document.get_mut(key) {
+            rewrite_path_values(value, local_dirs, prefix);
+        }
+    }
+}
+
+fn rewrite_path_values(value: &mut Value, local_dirs: &BTreeSet<String>, prefix: &str) {
+    match value {
+        Value::String(path) => {
+            if let Some(first) = Path::new(path).components().next() {
+                if let Component::Normal(name) = first {
+                    if local_dirs.contains(name.to_string_lossy().as_ref()) {
+                        *path = format!("{prefix}/{path}");
+                    }
+                }
+            }
+        }
+        Value::Sequence(values) => {
+            for value in values {
+                rewrite_path_values(value, local_dirs, prefix);
+            }
+        }
+        Value::Mapping(values) => {
+            for value in values.values_mut() {
+                rewrite_path_values(value, local_dirs, prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn local_directory_set(lock_path: &Path) -> Result<BTreeSet<String>> {
     let content = fs::read_to_string(lock_path)
         .with_context(|| format!("failed to read {}", lock_path.display()))?;
@@ -388,7 +547,7 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_manifest, execute_hardener, prepare_workspace, HardeningStatus};
+    use super::{activate_local_configs, build_manifest, execute_hardener, prepare_workspace, HardeningStatus};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -506,6 +665,45 @@ mod tests {
         assert_eq!(result.status, HardeningStatus::Completed);
         assert_eq!(result.changed_files, vec!["rtl/core.sv"]);
         assert!(aegis.join(".aegis/effective-rtl.json").is_file());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn activation_rewrites_git_and_root_local_paths_for_heris_soc() {
+        let base = temp_dir("activation");
+        let root = base.join("heris-soc");
+        let aegis = base.join("aegisrtl");
+        let checkout = aegis.join(".bender/git/checkouts/core-abcd");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(aegis.join("hw/local")).unwrap();
+        fs::write(checkout.join("Bender.yml"), "package:\n  name: core\n").unwrap();
+        fs::write(
+            aegis.join("Bender.lock"),
+            "packages:\n  core:\n    revision: abc\n    source:\n      Git: ssh://ihep/core.git\n  local:\n    source:\n      Path: hw/local\n",
+        )
+        .unwrap();
+        fs::write(
+            aegis.join("Bender.yml"),
+            "package:\n  name: root\ndependencies:\n  core_alias: { git: 'ssh://ihep/core.git', rev: abc }\n  local: { path: 'hw/local' }\nsources:\n  - hw/top.sv\n",
+        )
+        .unwrap();
+        fs::write(
+            aegis.join(".bender.yml"),
+            "overrides:\n  core: { git: 'ssh://ihep/core.git', rev: abc }\n",
+        )
+        .unwrap();
+
+        activate_local_configs(&aegis, &root).unwrap();
+
+        let root_bender = fs::read_to_string(root.join("Bender.yml")).unwrap();
+        let root_override = fs::read_to_string(root.join(".bender.yml")).unwrap();
+        assert!(root_bender.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
+        assert!(root_bender.contains("../aegisrtl/hw/local"));
+        assert!(root_bender.contains("../aegisrtl/hw/top.sv"));
+        assert!(root_override.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
+        assert!(aegis.join(".aegis/source-Bender.lock").is_file());
 
         fs::remove_dir_all(base).unwrap();
     }
