@@ -177,11 +177,38 @@ fn source_hashes(
 
 fn package_manifest_hashes(aegis: &Path) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
-    collect_package_manifests(aegis, aegis, &mut hashes)?;
+    let root_manifest = aegis.join("Bender.yml");
+    hashes.insert("Bender.yml".to_string(), file_hash(&root_manifest)?);
+
+    let checkouts = aegis.join(".bender/git/checkouts");
+    if checkouts.is_dir() {
+        for entry in fs::read_dir(&checkouts)
+            .with_context(|| format!("failed to read {}", checkouts.display()))?
+        {
+            let manifest = entry?.path().join("Bender.yml");
+            if manifest.is_file() {
+                let relative = manifest
+                    .strip_prefix(aegis)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                hashes.insert(relative, file_hash(&manifest)?);
+            }
+        }
+    }
+    for entry in
+        fs::read_dir(aegis).with_context(|| format!("failed to read {}", aegis.display()))?
+    {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        if path.is_dir() && !matches!(name, Some(".bender" | ".git" | ".aegis" | "scripts")) {
+            collect_local_package_manifests(aegis, &path, &mut hashes)?;
+        }
+    }
     Ok(hashes)
 }
 
-fn collect_package_manifests(
+fn collect_local_package_manifests(
     base: &Path,
     directory: &Path,
     hashes: &mut BTreeMap<String, String>,
@@ -189,13 +216,9 @@ fn collect_package_manifests(
     for entry in fs::read_dir(directory)
         .with_context(|| format!("failed to read {}", directory.display()))?
     {
-        let entry = entry?;
-        let path = entry.path();
+        let path = entry?.path();
         if path.is_dir() {
-            if path.file_name().and_then(|name| name.to_str()) == Some(".git") {
-                continue;
-            }
-            collect_package_manifests(base, &path, hashes)?;
+            collect_local_package_manifests(base, &path, hashes)?;
         } else if path.file_name().and_then(|name| name.to_str()) == Some("Bender.yml") {
             let relative = path
                 .strip_prefix(base)
@@ -415,6 +438,7 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
             .with_context(|| format!("no checkout found for locked package {package}"))?;
         git_paths.insert(url, format!("{prefix}/{checkout}"));
     }
+    write_source_metadata(aegis, &state_dir, &lock, &git_paths, &prefix)?;
 
     let bender_path = aegis.join("Bender.yml");
     let override_path = aegis.join(".bender.yml");
@@ -430,6 +454,58 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
     fs::write(&override_path, &override_output)?;
     fs::write(root.join("Bender.yml"), bender_output)?;
     fs::write(root.join(".bender.yml"), override_output)?;
+    Ok(())
+}
+
+fn write_source_metadata(
+    aegis: &Path,
+    state_dir: &Path,
+    lock: &Value,
+    git_paths: &BTreeMap<String, String>,
+    prefix: &str,
+) -> Result<()> {
+    let mut records = Vec::new();
+    if let Some(packages) = lock.get("packages").and_then(Value::as_mapping) {
+        for (name, package) in packages {
+            let name = name
+                .as_str()
+                .context("invalid package name in Bender.lock")?;
+            let source = package
+                .get("source")
+                .context("package source missing in Bender.lock")?;
+            let (source_kind, source_value, resolved_path) =
+                if let Some(url) = source.get("Git").and_then(Value::as_str) {
+                    let resolved = git_paths
+                        .get(url)
+                        .with_context(|| format!("no resolved path found for {name}"))?;
+                    ("git", url, resolved.clone())
+                } else if let Some(path) = source.get("Path").and_then(Value::as_str) {
+                    ("path", path, format!("{prefix}/{path}"))
+                } else {
+                    bail!("unsupported source for locked package {name}");
+                };
+            let local_path = resolved_path
+                .strip_prefix(&format!("{prefix}/"))
+                .unwrap_or(&resolved_path);
+            let manifest = aegis.join(local_path).join("Bender.yml");
+            let manifest_sha256 = manifest
+                .is_file()
+                .then(|| file_hash(&manifest))
+                .transpose()?;
+            records.push(serde_json::json!({
+                "name": name,
+                "source_kind": source_kind,
+                "source": source_value,
+                "revision": package.get("revision"),
+                "version": package.get("version"),
+                "resolved_path": resolved_path,
+                "manifest_sha256": manifest_sha256,
+            }));
+        }
+    }
+    let path = state_dir.join("source-packages.json");
+    fs::write(&path, serde_json::to_vec_pretty(&records)?)
+        .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -742,6 +818,7 @@ mod tests {
         let aegis = base.join("aegisrtl");
         fs::create_dir_all(aegis.join("scripts")).unwrap();
         fs::create_dir_all(aegis.join("rtl")).unwrap();
+        fs::write(aegis.join("Bender.yml"), "package:\n  name: root\n").unwrap();
         fs::write(aegis.join("rtl/core.sv"), "module core; endmodule\n").unwrap();
         let script = aegis.join("scripts/harden.sh");
         fs::write(
@@ -804,6 +881,9 @@ mod tests {
         assert!(root_bender.contains("../aegisrtl/hw/top.sv"));
         assert!(root_override.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
         assert!(aegis.join(".aegis/source-Bender.lock").is_file());
+        let metadata = fs::read_to_string(aegis.join(".aegis/source-packages.json")).unwrap();
+        assert!(metadata.contains("ssh://ihep/core.git"));
+        assert!(metadata.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
 
         fs::remove_dir_all(base).unwrap();
     }

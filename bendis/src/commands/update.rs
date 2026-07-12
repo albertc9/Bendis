@@ -56,7 +56,10 @@ pub fn run(hard: bool) -> Result<()> {
 
     // Step 3: Run format converter
     println!("  Converting URLs...");
-    let needs_update = format::convert(&bendis_dir, &root_dir)?;
+    let configs_changed = format::convert(&bendis_dir, &root_dir)?;
+    let needs_update = configs_changed
+        || !root_dir.join("Bender.lock").exists()
+        || !root_dir.join(".bender").exists();
 
     // Step 4: Ensure bendis_workspace/.gitignore has required entries (hw/, target/)
     println!("  Updating bendis_workspace/.gitignore...");

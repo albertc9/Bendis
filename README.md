@@ -60,6 +60,17 @@ Update dependencies with:
 bendis update
 ```
 
+To prepare dependencies for RTL hardening and activate the resulting local RTL, place the
+`aegisrtl` repository next to the project root and run:
+
+```bash
+bendis update --hard
+```
+
+Hard mode requires a Bender version with `script template-json` support. If
+`../aegisrtl/scripts/harden.sh` is missing, Bendis reports that hardening was skipped and
+activates the local unmodified RTL.
+
 #### Other commands
 
 All other commands are passed through to Bender transparently.
