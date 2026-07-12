@@ -9,7 +9,7 @@
 
 A patch tool for Bender to work better in the HERIS project.
 
-> Author: Albert L. Cheung, IHEP 
+> Author: Albert L. ZHANG, IHEP 
 > 
 > Email: albert.cheung@cern.ch
 ---
