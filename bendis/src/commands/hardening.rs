@@ -442,7 +442,6 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
     let LockSources {
         git_urls,
         local_dirs,
-        local_paths,
     } = lock_sources(&lock)?;
     let prefix = format!(
         "../{}",
@@ -459,20 +458,16 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
         git_paths.insert(url, format!("{prefix}/{checkout}"));
     }
     write_source_metadata(aegis, &state_dir, &lock, &git_paths, &prefix)?;
-    rewrite_package_dependency_graph(aegis, &checkout_paths, &local_paths)?;
 
     let bender_path = aegis.join("Bender.yml");
     let override_path = aegis.join(".bender.yml");
     let mut bender: Value = serde_yaml::from_str(&fs::read_to_string(&bender_path)?)?;
     let mut overrides: Value = serde_yaml::from_str(&fs::read_to_string(&override_path)?)?;
-    rewrite_dependency_section(&mut bender, "dependencies", &git_paths, &prefix)?;
-    rewrite_dependency_section(&mut overrides, "overrides", &git_paths, &prefix)?;
     rewrite_root_paths(&mut bender, &local_dirs, &prefix);
+    replace_with_complete_local_overrides(&mut overrides, &lock, &checkout_paths, &prefix)?;
 
     let bender_output = serde_yaml::to_string(&bender)?;
     let override_output = serde_yaml::to_string(&overrides)?;
-    fs::write(&bender_path, &bender_output)?;
-    fs::write(&override_path, &override_output)?;
     fs::write(root.join("Bender.yml"), bender_output)?;
     fs::write(root.join(".bender.yml"), override_output)?;
     Ok(())
@@ -565,13 +560,11 @@ fn checkout_paths_by_package(aegis: &Path) -> Result<BTreeMap<String, String>> {
 struct LockSources {
     git_urls: BTreeMap<String, String>,
     local_dirs: BTreeSet<String>,
-    local_paths: BTreeMap<String, String>,
 }
 
 fn lock_sources(lock: &Value) -> Result<LockSources> {
     let mut git_urls = BTreeMap::new();
     let mut local_dirs = BTreeSet::from(["hw".to_string(), "target".to_string()]);
-    let mut local_paths = BTreeMap::new();
     if let Some(packages) = lock.get("packages").and_then(Value::as_mapping) {
         for (name, package) in packages {
             let name = name
@@ -584,122 +577,54 @@ fn lock_sources(lock: &Value) -> Result<LockSources> {
                 git_urls.insert(name.to_string(), url.to_string());
             } else if let Some(path) = source.get("Path").and_then(Value::as_str) {
                 local_dirs.insert(top_level_directory(path)?);
-                local_paths.insert(name.to_ascii_lowercase(), path.to_string());
             }
         }
     }
     Ok(LockSources {
         git_urls,
         local_dirs,
-        local_paths,
     })
 }
 
-fn rewrite_package_dependency_graph(
-    aegis: &Path,
+fn replace_with_complete_local_overrides(
+    overrides: &mut Value,
+    lock: &Value,
     checkout_paths: &BTreeMap<String, String>,
-    local_paths: &BTreeMap<String, String>,
-) -> Result<()> {
-    let mut package_dirs: BTreeMap<String, PathBuf> = checkout_paths
-        .iter()
-        .map(|(name, path)| (name.clone(), aegis.join(path)))
-        .collect();
-    for (name, path) in local_paths {
-        package_dirs.insert(name.clone(), aegis.join(path));
-    }
-
-    for package_dir in package_dirs.values() {
-        let manifest_path = package_dir.join("Bender.yml");
-        if !manifest_path.is_file() {
-            bail!(
-                "package manifest does not exist: {}",
-                manifest_path.display()
-            );
-        }
-        let mut manifest: Value = serde_yaml::from_str(&fs::read_to_string(&manifest_path)?)?;
-        let Some(dependencies) = manifest
-            .get_mut("dependencies")
-            .and_then(Value::as_mapping_mut)
-        else {
-            continue;
-        };
-        for (name, specification) in dependencies {
-            let Some(name) = name.as_str() else { continue };
-            let Some(target_dir) = package_dirs.get(&name.to_ascii_lowercase()) else {
-                continue;
-            };
-            let relative = relative_path(package_dir, target_dir)?;
-            let mut path_specification = serde_yaml::Mapping::new();
-            path_specification.insert(Value::String("path".to_string()), Value::String(relative));
-            *specification = Value::Mapping(path_specification);
-        }
-        fs::write(&manifest_path, serde_yaml::to_string(&manifest)?)?;
-    }
-    Ok(())
-}
-
-fn relative_path(from: &Path, to: &Path) -> Result<String> {
-    let from_components: Vec<_> = from.components().collect();
-    let to_components: Vec<_> = to.components().collect();
-    let common = from_components
-        .iter()
-        .zip(&to_components)
-        .take_while(|(left, right)| left == right)
-        .count();
-    if common == 0 {
-        bail!(
-            "cannot create relative path from {} to {}",
-            from.display(),
-            to.display()
-        );
-    }
-
-    let mut result = PathBuf::new();
-    for _ in common..from_components.len() {
-        result.push("..");
-    }
-    for component in &to_components[common..] {
-        result.push(component.as_os_str());
-    }
-    if result.as_os_str().is_empty() {
-        result.push(".");
-    }
-    Ok(result.to_string_lossy().replace('\\', "/"))
-}
-
-fn rewrite_dependency_section(
-    document: &mut Value,
-    section: &str,
-    git_paths: &BTreeMap<String, String>,
     prefix: &str,
 ) -> Result<()> {
-    let Some(dependencies) = document.get_mut(section).and_then(Value::as_mapping_mut) else {
-        return Ok(());
-    };
-    for specification in dependencies.values_mut() {
-        let Some(mapping) = specification.as_mapping_mut() else {
-            continue;
-        };
-        let git_key = Value::String("git".to_string());
-        let path_key = Value::String("path".to_string());
-        let replacement = if let Some(url) = mapping.get(&git_key).and_then(Value::as_str) {
-            Some(
-                git_paths
-                    .get(url)
-                    .with_context(|| format!("no locked package found for Git dependency {url}"))?
-                    .clone(),
-            )
+    let packages = lock
+        .get("packages")
+        .and_then(Value::as_mapping)
+        .context("packages missing in Bender.lock")?;
+    let mut local_overrides = serde_yaml::Mapping::new();
+    for (name, package) in packages {
+        let name_text = name
+            .as_str()
+            .context("invalid package name in Bender.lock")?;
+        let source = package
+            .get("source")
+            .context("package source missing in Bender.lock")?;
+        let path = if source.get("Git").is_some() {
+            let checkout = checkout_paths
+                .get(&name_text.to_ascii_lowercase())
+                .with_context(|| format!("no checkout found for locked package {name_text}"))?;
+            format!("{prefix}/{checkout}")
+        } else if let Some(path) = source.get("Path").and_then(Value::as_str) {
+            format!("{prefix}/{path}")
         } else {
-            mapping
-                .get(&path_key)
-                .and_then(Value::as_str)
-                .map(|path| format!("{prefix}/{path}"))
+            bail!("unsupported source for locked package {name_text}");
         };
-        if let Some(path) = replacement {
-            mapping.clear();
-            mapping.insert(path_key, Value::String(path));
-        }
+        let mut specification = serde_yaml::Mapping::new();
+        specification.insert(Value::String("path".to_string()), Value::String(path));
+        local_overrides.insert(name.clone(), Value::Mapping(specification));
     }
+    let document = overrides
+        .as_mapping_mut()
+        .context("invalid .bender.yml document")?;
+    document.insert(
+        Value::String("overrides".to_string()),
+        Value::Mapping(local_overrides),
+    );
     Ok(())
 }
 
@@ -1000,16 +925,28 @@ mod tests {
 
         let root_bender = fs::read_to_string(root.join("Bender.yml")).unwrap();
         let root_override = fs::read_to_string(root.join(".bender.yml")).unwrap();
-        assert!(root_bender.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
-        assert!(root_bender.contains("../aegisrtl/hw/local"));
         assert!(root_bender.contains("../aegisrtl/hw/top.sv"));
         assert!(root_override.contains("../aegisrtl/.bender/git/checkouts/core-abcd"));
-        let checkout_bender = fs::read_to_string(checkout.join("Bender.yml")).unwrap();
-        assert!(checkout_bender.contains("../helper-efgh"));
-        assert!(!checkout_bender.contains("git:"));
-        let local_bender = fs::read_to_string(aegis.join("hw/local/Bender.yml")).unwrap();
-        assert!(local_bender.contains("../../.bender/git/checkouts/helper-efgh"));
-        assert!(!local_bender.contains("git:"));
+        assert!(root_override.contains("../aegisrtl/.bender/git/checkouts/helper-efgh"));
+        assert!(root_override.contains("../aegisrtl/hw/local"));
+        assert!(root_bender.contains("ssh://ihep/core.git"));
+        assert!(root_bender.contains("path: hw/local"));
+        assert_eq!(
+            fs::read_to_string(aegis.join("Bender.yml")).unwrap(),
+            "package:\n  name: root\ndependencies:\n  core_alias: { git: 'ssh://ihep/core.git', rev: abc }\n  local: { path: 'hw/local' }\nsources:\n  - hw/top.sv\n"
+        );
+        assert_eq!(
+            fs::read_to_string(aegis.join(".bender.yml")).unwrap(),
+            "overrides:\n  core: { git: 'ssh://ihep/core.git', rev: abc }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("Bender.yml")).unwrap(),
+            "package:\n  name: Core\ndependencies:\n  helper: { git: 'ssh://upstream/helper.git', version: 1.0.0 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(aegis.join("hw/local/Bender.yml")).unwrap(),
+            "package:\n  name: local\ndependencies:\n  helper: { git: 'ssh://upstream/helper.git', version: 1.0.0 }\n"
+        );
         assert!(aegis.join(".aegis/source-Bender.lock").is_file());
         let metadata = fs::read_to_string(aegis.join(".aegis/source-packages.json")).unwrap();
         assert!(metadata.contains("ssh://ihep/core.git"));
@@ -1078,9 +1015,11 @@ fi
         assert!(calls.contains("script template-json -t fpga -t xilinx"));
         assert!(calls.lines().last().unwrap().starts_with("--local update"));
         assert!(!root.join("build/questasim/.build-config").exists());
-        assert!(fs::read_to_string(root.join("Bender.yml"))
-            .unwrap()
-            .contains("../aegisrtl/.bender"));
+        let root_bender = fs::read_to_string(root.join("Bender.yml")).unwrap();
+        let root_overrides = fs::read_to_string(root.join(".bender.yml")).unwrap();
+        assert!(root_bender.contains("ssh://ihep/core.git"));
+        assert!(root_bender.contains("../aegisrtl/hw/core.sv"));
+        assert!(root_overrides.contains("../aegisrtl/.bender"));
 
         fs::remove_dir_all(base).unwrap();
     }

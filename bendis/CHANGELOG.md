@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ## 0.5.4 - 07-11-2026
 ### Fixed
-- Rewrite dependencies inside generated Git and Path packages to local relative paths before the final Bender update.
+- Generate complete local Path overrides while preserving dependency manifests and rebasing only root source paths.
 
 ## 0.5.3 - 07-11-2026
 ### Fixed
