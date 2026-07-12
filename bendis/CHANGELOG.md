@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.4 - 07-11-2026
+### Fixed
+- Rewrite dependencies inside generated Git and Path packages to local relative paths before the final Bender update.
+
 ## 0.5.3 - 07-11-2026
 ### Fixed
 - Match locked package names and checkout package names without ASCII case differences.
