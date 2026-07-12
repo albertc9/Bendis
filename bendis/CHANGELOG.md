@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.2 - 07-11-2026
+### Fixed
+- Accept both plain paths and source annotation objects in Bender `template-json` output.
+
 ## 0.5.1 - 07-11-2026
 ### Fixed
 - Show `bendis update --hard` in the root command help.

@@ -245,9 +245,24 @@ struct BenderScript {
 #[derive(Deserialize)]
 struct BenderSourceGroup {
     #[serde(default)]
-    files: Vec<PathBuf>,
+    files: Vec<BenderSourceFile>,
     #[serde(default)]
     metadata: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BenderSourceFile {
+    Path(PathBuf),
+    Annotated { file: PathBuf },
+}
+
+impl BenderSourceFile {
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Path(path) | Self::Annotated { file: path } => path,
+        }
+    }
 }
 
 pub fn build_manifest(
@@ -276,6 +291,7 @@ fn add_bender_inputs(
     for group in script.srcs {
         let is_test = group.metadata.to_ascii_lowercase().contains("target(test");
         for file in group.files {
+            let file = file.into_path();
             let path = relative_to_aegis(aegis, &file)?;
             let candidate = is_hdl(&path) && !is_test;
             insert_input(
@@ -777,7 +793,7 @@ mod tests {
         )
         .unwrap();
         let smoke = format!(
-            "{{\"srcs\":[{{\"file_type\":\"verilog\",\"files\":[{}],\"metadata\":\"Package(core) Target(rtl)\"}},{{\"file_type\":\"verilog\",\"files\":[{}],\"metadata\":\"Package(root) Target(test)\"}}]}}",
+            "{{\"srcs\":[{{\"file_type\":\"verilog\",\"files\":[{}],\"metadata\":\"Package(core) Target(rtl)\"}},{{\"file_type\":\"verilog\",\"files\":[{{\"comment\":null,\"file\":{}}}],\"metadata\":\"Package(root) Target(test)\"}}]}}",
             serde_json::to_string(&core).unwrap(),
             serde_json::to_string(&tb).unwrap()
         );
