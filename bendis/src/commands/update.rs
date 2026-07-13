@@ -60,9 +60,6 @@ pub fn run(hard: bool) -> Result<()> {
     // Step 3: Run format converter
     println!("  Converting URLs...");
     let configs_changed = format::convert(&bendis_dir, &root_dir)?;
-    let needs_update = configs_changed
-        || !root_dir.join("Bender.lock").exists()
-        || !root_dir.join(".bender").exists();
 
     // Step 4: Ensure bendis_workspace/.gitignore has required entries (hw/, target/)
     println!("  Updating bendis_workspace/.gitignore...");
@@ -72,15 +69,14 @@ pub fn run(hard: bool) -> Result<()> {
     println!("  Updating root .gitignore...");
     config::ensure_root_gitignore_excludes_hw_target()?;
 
-    // Step 6: Check if files changed, run bender update if needed
+    // Step 6: Materialize the converted exact lock without resolving versions again.
     println!("  Checking for changes...");
-    if needs_update {
-        println!("  Detected changes, updating dependencies...");
-        cleanup_root_files(&root_dir, hard)?;
-        run_bender_update_in_root()?;
+    if configs_changed {
+        println!("  Detected changes, checking out dependencies...");
     } else {
-        println!("  No changes detected, skipping bender update");
+        println!("  No changes detected, checking local dependency cache...");
     }
+    run_bender_checkout_in_root(&root_dir, Path::new("bender"))?;
 
     // Step 7: Clean up based on storage_saving_mode
     println!("  Cleaning up cache...");
@@ -215,89 +211,69 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_root_files(root_dir: &Path, preserve_bender_cache: bool) -> Result<()> {
-    // Remove old Bender.lock if exists
-    let old_lock = root_dir.join("Bender.lock");
-    if old_lock.exists() {
-        fs::remove_file(&old_lock).context("Failed to remove old Bender.lock")?;
+fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
+    let local = Command::new(bender)
+        .args(["--local", "--git-submodules", "false", "checkout"])
+        .current_dir(root_dir)
+        .output()
+        .context("Failed to run bender. Is bender installed and in PATH?")?;
+    if local.status.success() && checkouts_are_clean_and_complete(root_dir)? {
+        return Ok(());
     }
 
-    // Remove old .bender/ directory if exists
-    let old_bender_dir = root_dir.join(".bender");
-    if old_bender_dir.exists() && !preserve_bender_cache {
-        fs::remove_dir_all(&old_bender_dir).context("Failed to remove old .bender/ directory")?;
+    println!("  Local checkout could not be completed; retrying with remote access");
+    let remote = Command::new(bender)
+        .arg("checkout")
+        .current_dir(root_dir)
+        .output()
+        .context("Failed to retry bender checkout with remote access")?;
+    if !remote.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&remote.stdout));
+        eprint!("{}", String::from_utf8_lossy(&remote.stderr));
+        bail!("bender checkout failed in root directory");
     }
-
+    if !checkouts_are_clean_and_complete(root_dir)? {
+        bail!("bender checkout did not produce clean and complete dependencies");
+    }
     Ok(())
 }
 
-fn run_bender_update_in_root() -> Result<()> {
-    let mut cmd = Command::new("bender");
-    cmd.arg("update");
-
-    // Always capture output for error logging
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .context("Failed to run bender in root directory")?;
-
-    // Capture stdout and stderr
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut stderr_reader = BufReader::new(stderr);
-
-    let mut log_buffer = Vec::new();
-    let mut line = String::new();
-
-    // Read stdout (always visible for root bender update)
-    while stdout_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        print!("{}", line);
-        log_buffer.push(line.clone());
-        line.clear();
+fn checkouts_are_clean_and_complete(root_dir: &Path) -> Result<bool> {
+    let checkouts = root_dir.join(".bender/git/checkouts");
+    if !checkouts.is_dir() {
+        return Ok(true);
     }
-
-    // Read stderr (always visible for root bender update)
-    while stderr_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        eprint!("{}", line);
-        log_buffer.push(line.clone());
-        line.clear();
-    }
-
-    let status = child.wait().context("Failed to wait for bender process")?;
-
-    if !status.success() {
-        // Display simple error message with full log
-        eprintln!(
-            "\n{}",
-            "Error: bender update failed in root directory".red()
-        );
-        eprintln!("\nCommand output:");
-        for log_line in &log_buffer {
-            eprint!("{}", log_line);
+    for entry in fs::read_dir(&checkouts)
+        .with_context(|| format!("Failed to read {}", checkouts.display()))?
+    {
+        let path = entry?.path();
+        if !path.is_dir() || !path.join(".git").exists() {
+            continue;
         }
-
-        // Check for specific fetch/version error pattern
-        let has_fetch_error = log_buffer.iter().any(|line| {
-            line.contains("Fetching Dependency")
-                && line.contains("cannot satisfy requirement")
-                && line.contains("may need fetch")
-        });
-
-        if has_fetch_error {
-            eprintln!("\n{}", "Possible solution:".yellow());
-            eprintln!("  1. Delete {} directory", ".bender/".cyan());
-            eprintln!("  2. Check your internet connection");
-            eprintln!("  3. Run {} again", "bendis update".cyan());
+        let status = Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&path)
+            .output()
+            .with_context(|| format!("Failed to inspect {}", path.display()))?;
+        if !status.status.success() || !status.stdout.is_empty() {
+            return Ok(false);
         }
-
-        bail!("error: bender update in root directory failed");
+        let submodules = Command::new("git")
+            .args(["submodule", "status", "--recursive"])
+            .current_dir(&path)
+            .output()
+            .with_context(|| format!("Failed to inspect submodules in {}", path.display()))?;
+        if !submodules.status.success()
+            || submodules
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .any(|line| line.first() != Some(&b' '))
+        {
+            return Ok(false);
+        }
     }
-
-    Ok(())
+    Ok(true)
 }
 
 fn cleanup_bendis_workspace_bender_dir(bendis_dir: &Path, full_cleanup: bool) -> Result<()> {
@@ -345,7 +321,7 @@ fn verify_completion(root_dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::restore_root_override_for_workspace_update;
+    use super::{restore_root_override_for_workspace_update, run_bender_checkout_in_root};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -376,6 +352,147 @@ mod tests {
             fs::read_to_string(root.join(".bender.yml")).unwrap(),
             fs::read_to_string(workspace.join(".bender.yml")).unwrap()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_uses_local_cache_without_removing_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-checkout-{nonce}"));
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(root.join(".bender/git/db/core")).unwrap();
+        fs::write(root.join(".bender/git/db/core/marker"), "keep\n").unwrap();
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\n"
+        );
+        assert!(root.join(".bender/git/db/core/marker").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_retries_once_with_remote_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-retry-{nonce}"));
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != \"--local\" ]\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\ncheckout\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_retries_when_cached_worktree_is_modified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-dirty-{nonce}"));
+        let checkout = root.join(".bender/git/checkouts/core-abcd");
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(&checkout).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(checkout.join("untracked.sv"), "module untracked; endmodule\n").unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" != \"--local\" ]; then rm -f '{}'; fi\n",
+                log.display(),
+                checkout.join("untracked.sv").display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\ncheckout\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_rejects_an_unsuccessful_remote_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-unrepaired-{nonce}"));
+        let checkout = root.join(".bender/git/checkouts/core-abcd");
+        let bin = root.join("fake-bender");
+        fs::create_dir_all(&checkout).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(checkout.join("untracked.sv"), "module untracked; endmodule\n").unwrap();
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        assert!(run_bender_checkout_in_root(&root, &bin).is_err());
+
         fs::remove_dir_all(root).unwrap();
     }
 }
