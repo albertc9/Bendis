@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.10 - 07-12-2026
+### Changed
+- Sort generated dependency overrides by package name for deterministic Bender configuration output.
+- Keep dependency-only Git diffs stable across repeated updates.
+
 ## 0.5.9 - 07-12-2026
 ### Fixed
 - Normalize project-local Path entries in `bendis_workspace/Bender.lock` as well as the active root lock.
