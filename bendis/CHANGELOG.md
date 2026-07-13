@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.8 - 07-12-2026
+### Fixed
+- Resolve relative project and workspace directories before normalizing absolute Path entries.
+- Handle Bender lock paths correctly when Bendis is run from `heris-soc/` with `root_dir` set to `.`.
+
 ## 0.5.7 - 07-12-2026
 ### Fixed
 - Normalize project-local absolute Path entries from Bender lock files before preparing AegisRTL.
