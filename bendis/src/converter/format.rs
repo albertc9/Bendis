@@ -274,7 +274,14 @@ fn generate_overrides_lines(all_overrides: &HashMap<String, HashMap<String, serd
     }
 
     let mut lines = Vec::new();
-    for (name, dep_info) in all_overrides {
+    let mut names: Vec<&String> = all_overrides.keys().collect();
+    names.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    for name in names {
+        let dep_info = &all_overrides[name];
         lines.push(format_dependency_line(name, dep_info, max_name_len, max_url_len));
     }
 
@@ -445,8 +452,9 @@ fn normalize_lock_paths(lock: &mut LockFile, bendis_dir: &Path, root_dir: &Path)
 
 #[cfg(test)]
 mod tests {
-    use super::convert;
+    use super::{convert, generate_overrides_lines};
     use serde_yaml::Value;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -595,5 +603,30 @@ mod tests {
             "hw/vendored_ips/gpio"
         );
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn generated_overrides_are_sorted_by_dependency_name() {
+        let mut overrides = HashMap::new();
+        for name in ["zeta", "theta", "omega", "gamma", "delta", "beta", "alpha"] {
+            overrides.insert(
+                name.to_string(),
+                HashMap::from([(
+                    "path".to_string(),
+                    Value::String(format!("hw/{name}")),
+                )]),
+            );
+        }
+
+        let lines = generate_overrides_lines(&overrides);
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim_start().split(':').next().unwrap())
+            .collect();
+
+        assert_eq!(
+            names,
+            vec!["alpha", "beta", "delta", "gamma", "omega", "theta", "zeta"]
+        );
     }
 }
