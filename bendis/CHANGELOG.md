@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.6 - 07-12-2026
+### Changed
+- Reuse exact Bender lock files and local dependency caches during IHEP and AegisRTL checkout.
+- Preserve the root Bender cache and AegisRTL Git databases across updates.
+
+### Fixed
+- Report skipped and failed hardening without describing unmodified RTL as hardened.
+- Pair dependency checkouts by package name without copying Git metadata or path-specific checkout suffixes.
+
 ## 0.5.5 - 07-11-2026
 ### Fixed
 - Restore the root override from `bendis_workspace/.bender.yml` before updating workspace dependencies.

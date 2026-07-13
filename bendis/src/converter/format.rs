@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -52,7 +52,7 @@ struct Package {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct LockFile {
-    packages: HashMap<String, Package>,
+    packages: BTreeMap<String, Package>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -456,10 +456,9 @@ mod tests {
 
         convert(&workspace, &base).unwrap();
 
-        let lock: Value = serde_yaml::from_str(
-            &fs::read_to_string(base.join("Bender.lock")).unwrap(),
-        )
-        .unwrap();
+        let lock_text = fs::read_to_string(base.join("Bender.lock")).unwrap();
+        assert!(lock_text.find("  core:").unwrap() < lock_text.find("  helper:").unwrap());
+        let lock: Value = serde_yaml::from_str(&lock_text).unwrap();
         assert_eq!(
             lock["packages"]["core"]["source"]["Git"],
             "git@code.ihep.ac.cn:heris/heris-platform/core.git"
