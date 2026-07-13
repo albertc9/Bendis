@@ -384,6 +384,7 @@ pub fn convert(
             package_info.source = Source::Git(git_url.clone());
         }
     }
+    normalize_lock_paths(&mut lock_data, bendis_dir, root_dir)?;
     let updated_lock = serde_yaml::to_string(&lock_data)
         .context("Failed to serialize converted Bender.lock")?;
 
@@ -404,6 +405,28 @@ pub fn convert(
         .context("Failed to write Bender.lock to root")?;
 
     Ok(changed)
+}
+
+fn normalize_lock_paths(lock: &mut LockFile, bendis_dir: &Path, root_dir: &Path) -> Result<()> {
+    for (package, package_info) in &mut lock.packages {
+        let Source::Path(path) = &mut package_info.source else {
+            continue;
+        };
+        let absolute = Path::new(path);
+        if !absolute.is_absolute() {
+            continue;
+        }
+        let relative = absolute
+            .strip_prefix(bendis_dir)
+            .or_else(|_| absolute.strip_prefix(root_dir))
+            .with_context(|| {
+                format!(
+                    "local dependency path for {package} is outside the project: {path}"
+                )
+            })?;
+        *path = relative.to_string_lossy().replace('\\', "/");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -472,6 +495,40 @@ mod tests {
         );
         assert_eq!(lock["packages"]["helper"]["revision"], "def456");
 
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn convert_rebases_project_local_absolute_lock_paths() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-path-rebase-{nonce}"));
+        let workspace = base.join("bendis_workspace");
+        let gpio = base.join("hw/vendored_ips/gpio");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&gpio).unwrap();
+        fs::write(
+            workspace.join("Bender.yml"),
+            "dependencies:\n  gpio: { path: 'hw/vendored_ips/gpio' }\n",
+        )
+        .unwrap();
+        fs::write(workspace.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(
+            workspace.join("Bender.lock"),
+            format!(
+                "packages:\n  gpio:\n    revision: null\n    version: null\n    source:\n      Path: {}\n    dependencies: []\n",
+                gpio.display()
+            ),
+        )
+        .unwrap();
+
+        convert(&workspace, &base).unwrap();
+
+        let lock: Value =
+            serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
+        assert_eq!(
+            lock["packages"]["gpio"]["source"]["Path"],
+            "hw/vendored_ips/gpio"
+        );
         fs::remove_dir_all(base).unwrap();
     }
 }
