@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.11 - 07-12-2026
+### Changed
+- Replace generated local dependency directories instead of merging with content from earlier hardening runs.
+- Reject local dependency directories that conflict with tracked AegisRTL tool content.
+
 ## 0.5.10 - 07-12-2026
 ### Changed
 - Sort generated dependency overrides by package name for deterministic Bender configuration output.
