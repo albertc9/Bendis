@@ -1,13 +1,28 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 enum Source {
     Git(String),
     Path(String),
+}
+
+impl Serialize for Source {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Source::Git(url) => map.serialize_entry("Git", url)?,
+            Source::Path(path) => map.serialize_entry("Path", path)?,
+        }
+        map.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for Source {
@@ -333,7 +348,7 @@ pub fn convert(
 
     let lock_content = fs::read_to_string(&lock_path)
         .context("Failed to read bendis_workspace/Bender.lock")?;
-    let lock_data: LockFile = serde_yaml::from_str(&lock_content)
+    let mut lock_data: LockFile = serde_yaml::from_str(&lock_content)
         .context("Failed to parse Bender.lock")?;
 
     let yml_content = fs::read_to_string(&yml_path)
@@ -356,11 +371,28 @@ pub fn convert(
 
     // Update .bender.yml
     let updated_bender_yml = update_bender_yml_overrides(&bender_yml_text, &existing_overrides, &missing_deps);
+    let mut effective_overrides = existing_overrides;
+    effective_overrides.extend(missing_deps);
+    for (package, package_info) in &mut lock_data.packages {
+        let Some(override_info) = effective_overrides.get(package) else {
+            continue;
+        };
+        let Some(serde_yaml::Value::String(git_url)) = override_info.get("git") else {
+            continue;
+        };
+        if matches!(package_info.source, Source::Git(_)) {
+            package_info.source = Source::Git(git_url.clone());
+        }
+    }
+    let updated_lock = serde_yaml::to_string(&lock_data)
+        .context("Failed to serialize converted Bender.lock")?;
 
     let root_yml_path = root_dir.join("Bender.yml");
     let output_path = root_dir.join(".bender.yml");
+    let root_lock_path = root_dir.join("Bender.lock");
     let changed = fs::read_to_string(&root_yml_path).ok().as_deref() != Some(&yml_content)
-        || fs::read_to_string(&output_path).ok().as_deref() != Some(&updated_bender_yml);
+        || fs::read_to_string(&output_path).ok().as_deref() != Some(&updated_bender_yml)
+        || fs::read_to_string(&root_lock_path).ok().as_deref() != Some(&updated_lock);
 
     fs::write(&root_yml_path, &yml_content)
         .context("Failed to copy Bender.yml to root")?;
@@ -368,6 +400,8 @@ pub fn convert(
     // Write to root
     fs::write(&output_path, updated_bender_yml)
         .context("Failed to write .bender.yml to root")?;
+    fs::write(&root_lock_path, updated_lock)
+        .context("Failed to write Bender.lock to root")?;
 
     Ok(changed)
 }
@@ -375,6 +409,7 @@ pub fn convert(
 #[cfg(test)]
 mod tests {
     use super::convert;
+    use serde_yaml::Value;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -393,6 +428,50 @@ mod tests {
 
         assert!(convert(&workspace, &base).unwrap());
         assert!(!convert(&workspace, &base).unwrap());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn convert_writes_exact_lock_with_effective_override_sources() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-lock-convert-{nonce}"));
+        let workspace = base.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            workspace.join("Bender.yml"),
+            "dependencies:\n  core: { git: 'https://github.com/pulp-platform/core.git', version: 1.2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".bender.yml"),
+            "overrides:\n  core: { git: 'git@code.ihep.ac.cn:heris/heris-platform/core.git', version: 1.2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("Bender.lock"),
+            "packages:\n  core:\n    revision: abc123\n    version: 1.2.3\n    source:\n      Git: https://github.com/pulp-platform/core.git\n    dependencies:\n      - helper\n  helper:\n    revision: def456\n    version: null\n    source:\n      Git: https://github.com/pulp-platform/helper.git\n    dependencies: []\n",
+        )
+        .unwrap();
+
+        convert(&workspace, &base).unwrap();
+
+        let lock: Value = serde_yaml::from_str(
+            &fs::read_to_string(base.join("Bender.lock")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lock["packages"]["core"]["source"]["Git"],
+            "git@code.ihep.ac.cn:heris/heris-platform/core.git"
+        );
+        assert_eq!(lock["packages"]["core"]["revision"], "abc123");
+        assert_eq!(lock["packages"]["core"]["version"], "1.2.3");
+        assert_eq!(lock["packages"]["core"]["dependencies"][0], "helper");
+        assert_eq!(
+            lock["packages"]["helper"]["source"]["Git"],
+            "git@code.ihep.ac.cn:heris/heris-platform/helper.git"
+        );
+        assert_eq!(lock["packages"]["helper"]["revision"], "def456");
 
         fs::remove_dir_all(base).unwrap();
     }
