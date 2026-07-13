@@ -9,6 +9,12 @@ use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
 use crate::utils::config::{self, BendisConfig};
 
+#[derive(Default)]
+struct ConflictCleanupResult {
+    removed: usize,
+    preserved: Vec<String>,
+}
+
 pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
@@ -109,6 +115,14 @@ pub fn run(hard: bool) -> Result<()> {
         for message in hardening_completion_messages(&result) {
             println!("{message}");
         }
+    }
+
+    let cleanup = cleanup_generated_conflict_copies(&root_dir, &bendis_dir, hard)?;
+    if cleanup.removed > 0 {
+        println!("Removed generated conflict copies: {}", cleanup.removed);
+    }
+    for path in cleanup.preserved {
+        eprintln!("Warning: possible workspace conflict copy was not removed: {path}");
     }
 
     println!("Done");
@@ -324,16 +338,198 @@ fn verify_completion(root_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cleanup_generated_conflict_copies(
+    root_dir: &Path,
+    bendis_dir: &Path,
+    hard: bool,
+) -> Result<ConflictCleanupResult> {
+    let mut result = ConflictCleanupResult::default();
+    for canonical in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+        result.removed += remove_numbered_file_copies(root_dir, canonical)?;
+    }
+    result.removed += remove_numbered_file_copies(bendis_dir, "Bender.lock")?;
+    for canonical in ["Bender.yml", ".bender.yml"] {
+        for path in numbered_file_copies(bendis_dir, canonical)? {
+            let directory = bendis_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("bendis_workspace");
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap();
+            result.preserved.push(format!("{directory}/{file_name}"));
+        }
+    }
+    if hard {
+        let root = root_dir
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", root_dir.display()))?;
+        let aegis = root
+            .parent()
+            .context("project root has no parent directory")?
+            .join("aegisrtl");
+        for canonical in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+            result.removed += remove_numbered_file_copies(&aegis, canonical)?;
+        }
+    }
+    result.preserved.sort();
+    Ok(result)
+}
+
+fn remove_numbered_file_copies(directory: &Path, canonical: &str) -> Result<usize> {
+    let copies = numbered_file_copies(directory, canonical)?;
+    for path in &copies {
+        fs::remove_file(path)?;
+    }
+    Ok(copies.len())
+}
+
+fn numbered_file_copies(directory: &Path, canonical: &str) -> Result<Vec<std::path::PathBuf>> {
+    if !directory.join(canonical).is_file() {
+        return Ok(Vec::new());
+    }
+
+    let (stem, extension) = canonical
+        .rsplit_once('.')
+        .context("generated file name has no extension")?;
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(directory)
+        .with_context(|| format!("Failed to scan {}", directory.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(number) = file_name
+            .strip_prefix(stem)
+            .and_then(|suffix| suffix.strip_prefix(' '))
+            .and_then(|suffix| suffix.strip_suffix(&format!(".{extension}")))
+        else {
+            continue;
+        };
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let mut digits = number.bytes();
+        if digits
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit() && byte != b'0')
+            && digits.all(|byte| byte.is_ascii_digit())
+            && metadata.file_type().is_file()
+        {
+            copies.push(entry.path());
+        }
+    }
+    copies.sort();
+    Ok(copies)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        hardening_completion_messages, restore_root_override_for_workspace_update,
-        run_bender_checkout_in_root,
+        cleanup_generated_conflict_copies, hardening_completion_messages,
+        restore_root_override_for_workspace_update, run_bender_checkout_in_root,
     };
     use crate::commands::hardening::{HardeningResult, HardeningStatus};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn successful_update_removes_numbered_root_override_copy() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(root.join(".bender 2.yml"), "stale\n").unwrap();
+
+        let result = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+
+        assert_eq!(result.removed, 1);
+        assert!(root.join(".bender.yml").is_file());
+        assert!(!root.join(".bender 2.yml").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_workspace_lock_copy_but_preserves_workspace_config_copy() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("Bender.lock"), "packages: {}\n").unwrap();
+        fs::write(workspace.join("Bender 2.lock"), "stale\n").unwrap();
+        fs::write(workspace.join("Bender.yml"), "dependencies: {}\n").unwrap();
+        fs::write(workspace.join("Bender 2.yml"), "possible user changes\n").unwrap();
+
+        let result = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+
+        assert_eq!(result.removed, 1);
+        assert_eq!(result.preserved, vec!["bendis_workspace/Bender 2.yml"]);
+        assert!(!workspace.join("Bender 2.lock").exists());
+        assert!(workspace.join("Bender 2.yml").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hard_cleanup_removes_numbered_aegis_generated_file_copy() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root = base.join("heris-soc");
+        let workspace = root.join("bendis_workspace");
+        let aegis = base.join("aegisrtl");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&aegis).unwrap();
+        fs::write(aegis.join("Bender.lock"), "packages: {}\n").unwrap();
+        fs::write(aegis.join("Bender 3.lock"), "stale\n").unwrap();
+
+        let normal = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+        assert_eq!(normal.removed, 0);
+        assert!(aegis.join("Bender 3.lock").is_file());
+
+        let hard = cleanup_generated_conflict_copies(&root, &workspace, true).unwrap();
+        assert_eq!(hard.removed, 1);
+        assert!(!aegis.join("Bender 3.lock").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_ignores_non_conflict_names_directories_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(root.join("Bender 4.yml")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(root.join("Bender.yml"), "dependencies: {}\n").unwrap();
+        fs::write(root.join("Bender 02.yml"), "keep\n").unwrap();
+        fs::write(root.join("Bender copy.yml"), "keep\n").unwrap();
+        symlink(root.join("Bender.yml"), root.join("Bender 5.yml")).unwrap();
+
+        let result = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+
+        assert_eq!(result.removed, 0);
+        assert!(root.join("Bender 02.yml").is_file());
+        assert!(root.join("Bender copy.yml").is_file());
+        assert!(root.join("Bender 4.yml").is_dir());
+        assert!(fs::symlink_metadata(root.join("Bender 5.yml"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn workspace_update_restores_root_override_before_running_bender() {
@@ -446,5 +642,4 @@ mod tests {
             ]
         );
     }
-
 }
