@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.12 - 07-12-2026
+### Fixed
+- Remove numbered conflict copies of generated Bender configuration and lock files after a successful update.
+- Preserve and report numbered configuration copies in `bendis_workspace/` because they may contain user changes.
+
 ## 0.5.11 - 07-12-2026
 ### Changed
 - Replace generated local dependency directories instead of merging with content from earlier hardening runs.
