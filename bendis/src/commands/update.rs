@@ -99,24 +99,37 @@ pub fn run(hard: bool) -> Result<()> {
 
     if hard {
         println!("Preparing AegisRTL workspace...");
-        let result = hardening::run(&root_dir)?;
-        match result.status {
-            HardeningStatus::Completed => {
-                println!(
-                    "Hardening completed. Changed RTL files: {}",
-                    result.changed_files.len()
-                );
+        let result = match hardening::run(&root_dir) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("Hardening failed; local RTL dependencies were not activated");
+                return Err(error);
             }
-            HardeningStatus::Skipped => {
-                println!("Hardening skipped: aegisrtl/scripts/harden.sh was not found");
-            }
+        };
+        for message in hardening_completion_messages(&result) {
+            println!("{message}");
         }
-        println!("Hardened RTL dependencies activated");
     }
 
     println!("Done");
 
     Ok(())
+}
+
+fn hardening_completion_messages(result: &hardening::HardeningResult) -> Vec<String> {
+    match result.status {
+        HardeningStatus::Completed => vec![
+            format!(
+                "Hardening completed. Changed RTL files: {}",
+                result.changed_files.len()
+            ),
+            "Hardened RTL dependencies activated".to_string(),
+        ],
+        HardeningStatus::Skipped => vec![
+            "Hardening skipped: aegisrtl/scripts/harden.sh was not found".to_string(),
+            "Local RTL dependencies activated without hardening".to_string(),
+        ],
+    }
 }
 
 fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path) -> Result<()> {
@@ -217,7 +230,7 @@ fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
         .current_dir(root_dir)
         .output()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
-    if local.status.success() && checkouts_are_clean_and_complete(root_dir)? {
+    if local.status.success() && checkouts_have_complete_submodules(root_dir)? {
         return Ok(());
     }
 
@@ -232,13 +245,13 @@ fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
         eprint!("{}", String::from_utf8_lossy(&remote.stderr));
         bail!("bender checkout failed in root directory");
     }
-    if !checkouts_are_clean_and_complete(root_dir)? {
-        bail!("bender checkout did not produce clean and complete dependencies");
+    if !checkouts_have_complete_submodules(root_dir)? {
+        bail!("bender checkout did not produce complete dependency submodules");
     }
     Ok(())
 }
 
-fn checkouts_are_clean_and_complete(root_dir: &Path) -> Result<bool> {
+fn checkouts_have_complete_submodules(root_dir: &Path) -> Result<bool> {
     let checkouts = root_dir.join(".bender/git/checkouts");
     if !checkouts.is_dir() {
         return Ok(true);
@@ -249,14 +262,6 @@ fn checkouts_are_clean_and_complete(root_dir: &Path) -> Result<bool> {
         let path = entry?.path();
         if !path.is_dir() || !path.join(".git").exists() {
             continue;
-        }
-        let status = Command::new("git")
-            .args(["status", "--porcelain", "--untracked-files=all"])
-            .current_dir(&path)
-            .output()
-            .with_context(|| format!("Failed to inspect {}", path.display()))?;
-        if !status.status.success() || !status.stdout.is_empty() {
-            return Ok(false);
         }
         let submodules = Command::new("git")
             .args(["submodule", "status", "--recursive"])
@@ -321,7 +326,11 @@ fn verify_completion(root_dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{restore_root_override_for_workspace_update, run_bender_checkout_in_root};
+    use super::{
+        hardening_completion_messages, restore_root_override_for_workspace_update,
+        run_bender_checkout_in_root,
+    };
+    use crate::commands::hardening::{HardeningResult, HardeningStatus};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -422,77 +431,20 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
-    fn root_checkout_retries_when_cached_worktree_is_modified() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("bendis-root-dirty-{nonce}"));
-        let checkout = root.join(".bender/git/checkouts/core-abcd");
-        let bin = root.join("fake-bender");
-        let log = root.join("calls.log");
-        fs::create_dir_all(&checkout).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .arg(&checkout)
-            .status()
-            .unwrap()
-            .success());
-        fs::write(checkout.join("untracked.sv"), "module untracked; endmodule\n").unwrap();
-        fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" != \"--local\" ]; then rm -f '{}'; fi\n",
-                log.display(),
-                checkout.join("untracked.sv").display()
-            ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&bin).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&bin, permissions).unwrap();
-
-        run_bender_checkout_in_root(&root, &bin).unwrap();
+    fn skipped_hardening_reports_unmodified_local_rtl_activation() {
+        let result = HardeningResult {
+            status: HardeningStatus::Skipped,
+            changed_files: Vec::new(),
+        };
 
         assert_eq!(
-            fs::read_to_string(&log).unwrap(),
-            "--local --git-submodules false checkout\ncheckout\n"
+            hardening_completion_messages(&result),
+            vec![
+                "Hardening skipped: aegisrtl/scripts/harden.sh was not found".to_string(),
+                "Local RTL dependencies activated without hardening".to_string(),
+            ]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn root_checkout_rejects_an_unsuccessful_remote_repair() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("bendis-root-unrepaired-{nonce}"));
-        let checkout = root.join(".bender/git/checkouts/core-abcd");
-        let bin = root.join("fake-bender");
-        fs::create_dir_all(&checkout).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .arg(&checkout)
-            .output()
-            .unwrap()
-            .status
-            .success());
-        fs::write(checkout.join("untracked.sv"), "module untracked; endmodule\n").unwrap();
-        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = fs::metadata(&bin).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&bin, permissions).unwrap();
-
-        assert!(run_bender_checkout_in_root(&root, &bin).is_err());
-
-        fs::remove_dir_all(root).unwrap();
-    }
 }

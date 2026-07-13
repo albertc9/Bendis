@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const GENERATED_ENTRIES: &[&str] = &[
-    ".bender",
+    ".bender/git/checkouts",
     "Bender.yml",
     ".bender.yml",
     "Bender.lock",
@@ -56,13 +56,7 @@ pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
         .join("aegisrtl");
 
     prepare_workspace(&root, &aegis)?;
-    run_command(
-        Command::new(bender).args(["-d", &aegis.to_string_lossy(), "update"]),
-        "bender update failed in AegisRTL",
-    )?;
-    if !aegis.join("Bender.lock").is_file() {
-        bail!("bender update did not create AegisRTL/Bender.lock");
-    }
+    materialize_aegis_checkouts(bender, &root, &aegis)?;
 
     let smoke = template_json(
         bender,
@@ -90,6 +84,62 @@ pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
         bail!("local bender update did not create project Bender.lock");
     }
     Ok(result)
+}
+
+fn materialize_aegis_checkouts(bender: &Path, root: &Path, aegis: &Path) -> Result<()> {
+    let used_remote = checkout_aegis(bender, aegis)?;
+    if root_checkouts_are_clean_and_complete(root)? {
+        overlay_checkout_files(root, aegis)?;
+    } else if !used_remote {
+        println!("Local dependency checkout is modified; fetching a clean checkout");
+        remove_generated_entry(aegis, ".bender/git/checkouts")?;
+        checkout_aegis_remote(bender, aegis)?;
+    }
+    Ok(())
+}
+
+fn checkout_aegis(bender: &Path, aegis: &Path) -> Result<bool> {
+    let lock_path = aegis.join("Bender.lock");
+    let expected_lock = fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let local = Command::new(bender)
+        .args(["--local", "--git-submodules", "false", "checkout"])
+        .current_dir(aegis)
+        .output()
+        .context("failed to run local bender checkout in AegisRTL")?;
+    if !local.status.success() {
+        println!("Local checkout could not be completed; retrying with remote access");
+        checkout_aegis_remote(bender, aegis)?;
+        return Ok(true);
+    }
+    let actual_lock = fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    if actual_lock != expected_lock {
+        bail!("bender checkout changed AegisRTL/Bender.lock");
+    }
+    Ok(false)
+}
+
+fn checkout_aegis_remote(bender: &Path, aegis: &Path) -> Result<()> {
+    let lock_path = aegis.join("Bender.lock");
+    let expected_lock = fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let remote = Command::new(bender)
+        .arg("checkout")
+        .current_dir(aegis)
+        .output()
+        .context("failed to retry AegisRTL checkout with remote access")?;
+    if !remote.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&remote.stdout));
+        eprint!("{}", String::from_utf8_lossy(&remote.stderr));
+        bail!("bender checkout failed in AegisRTL");
+    }
+    let actual_lock = fs::read(&lock_path)
+        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    if actual_lock != expected_lock {
+        bail!("bender checkout changed AegisRTL/Bender.lock");
+    }
+    Ok(())
 }
 
 fn template_json(bender: &Path, aegis: &Path, targets: &[&str]) -> Result<String> {
@@ -412,9 +462,11 @@ pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
     for entry in GENERATED_ENTRIES {
         remove_generated_entry(&aegis, entry)?;
     }
+    seed_missing_databases(&root, &aegis)?;
 
     copy_file(&root.join("Bender.yml"), &aegis.join("Bender.yml"))?;
     copy_file(&root.join(".bender.yml"), &aegis.join(".bender.yml"))?;
+    copy_file(&root.join("Bender.lock"), &aegis.join("Bender.lock"))?;
 
     for name in &local_dirs {
         let source = root.join(name);
@@ -424,6 +476,29 @@ pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
     }
 
     Ok(local_dirs.into_iter().collect())
+}
+
+fn seed_missing_databases(root: &Path, aegis: &Path) -> Result<()> {
+    let source = root.join(".bender/git/db");
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let destination = aegis.join(".bender/git/db");
+    fs::create_dir_all(&destination)
+        .with_context(|| format!("failed to create {}", destination.display()))?;
+    for entry in fs::read_dir(&source)
+        .with_context(|| format!("failed to read {}", source.display()))?
+    {
+        let entry = entry?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let target = destination.join(entry.file_name());
+        if !target.exists() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
@@ -555,6 +630,62 @@ fn checkout_paths_by_package(aegis: &Path) -> Result<BTreeMap<String, String>> {
         }
     }
     Ok(packages)
+}
+
+fn overlay_checkout_files(root: &Path, aegis: &Path) -> Result<()> {
+    let sources = checkout_paths_by_package(root)?;
+    let destinations = checkout_paths_by_package(aegis)?;
+    for (package, source) in sources {
+        let destination = destinations
+            .get(&package)
+            .with_context(|| format!("no AegisRTL checkout found for package {package}"))?;
+        copy_worktree_recursive(&root.join(source), &aegis.join(destination))?;
+    }
+    Ok(())
+}
+
+fn root_checkouts_are_clean_and_complete(root: &Path) -> Result<bool> {
+    let checkouts = root.join(".bender/git/checkouts");
+    if !checkouts.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&checkouts)
+        .with_context(|| format!("failed to read {}", checkouts.display()))?
+    {
+        let path = entry?.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join("Bender.yml").is_file() && !path.join(".git").exists() {
+            return Ok(false);
+        }
+        if !path.join(".git").exists() {
+            continue;
+        }
+        let status = Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&path)
+            .output()
+            .with_context(|| format!("failed to inspect {}", path.display()))?;
+        if !status.status.success() || !status.stdout.is_empty() {
+            return Ok(false);
+        }
+        let submodules = Command::new("git")
+            .args(["submodule", "status", "--recursive"])
+            .current_dir(&path)
+            .output()
+            .with_context(|| format!("failed to inspect submodules in {}", path.display()))?;
+        if !submodules.status.success()
+            || submodules
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .any(|line| line.first() != Some(&b' '))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct LockSources {
@@ -732,14 +863,37 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+fn copy_worktree_recursive(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)
+        .with_context(|| format!("failed to create {}", destination.display()))?;
+    for entry in
+        fs::read_dir(source).with_context(|| format!("failed to read {}", source.display()))?
+    {
+        let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_worktree_recursive(&source_path, &destination_path)?;
+        } else {
+            copy_file(&source_path, &destination_path)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        activate_local_configs, build_manifest, execute_hardener, prepare_workspace,
+        activate_local_configs, build_manifest, execute_hardener, materialize_aegis_checkouts,
+        overlay_checkout_files, prepare_workspace, root_checkouts_are_clean_and_complete,
         run_with_bender, HardeningStatus,
     };
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -760,11 +914,14 @@ mod tests {
         fs::create_dir_all(root.join("hw/rtl")).unwrap();
         fs::create_dir_all(root.join("target/sim")).unwrap();
         fs::create_dir_all(root.join("sw/runtime")).unwrap();
+        fs::create_dir_all(root.join(".bender/git/db/new-core")).unwrap();
         fs::create_dir_all(aegis.join("scripts")).unwrap();
-        fs::create_dir_all(aegis.join(".bender/old")).unwrap();
+        fs::create_dir_all(aegis.join(".bender/git/db/core")).unwrap();
+        fs::create_dir_all(aegis.join(".bender/git/checkouts/old")).unwrap();
         fs::write(root.join("hw/rtl/core.sv"), "module core; endmodule\n").unwrap();
         fs::write(root.join("target/sim/tb.sv"), "module tb; endmodule\n").unwrap();
         fs::write(root.join("sw/runtime/start.S"), "nop\n").unwrap();
+        fs::write(root.join(".bender/git/db/new-core/object"), "new\n").unwrap();
         fs::write(root.join("Bender.yml"), "package:\n  name: root\n").unwrap();
         fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
         fs::write(
@@ -773,7 +930,8 @@ mod tests {
         )
         .unwrap();
         fs::write(aegis.join("scripts/harden.sh"), "#!/bin/sh\n").unwrap();
-        fs::write(aegis.join(".bender/old/data"), "stale\n").unwrap();
+        fs::write(aegis.join(".bender/git/db/core/object"), "cached\n").unwrap();
+        fs::write(aegis.join(".bender/git/checkouts/old/data"), "stale\n").unwrap();
         fs::write(aegis.join("Bender.lock"), "stale\n").unwrap();
 
         let copied = prepare_workspace(&root, &aegis).unwrap();
@@ -786,8 +944,16 @@ mod tests {
         assert!(aegis.join("target/sim/tb.sv").is_file());
         assert!(aegis.join("sw/runtime/start.S").is_file());
         assert!(aegis.join("scripts/harden.sh").is_file());
-        assert!(!aegis.join(".bender").exists());
-        assert!(!aegis.join("Bender.lock").exists());
+        assert!(aegis.join(".bender/git/db/core/object").is_file());
+        assert_eq!(
+            fs::read_to_string(aegis.join(".bender/git/db/new-core/object")).unwrap(),
+            "new\n"
+        );
+        assert!(!aegis.join(".bender/git/checkouts").exists());
+        assert_eq!(
+            fs::read_to_string(aegis.join("Bender.lock")).unwrap(),
+            fs::read_to_string(root.join("Bender.lock")).unwrap()
+        );
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -839,6 +1005,112 @@ mod tests {
             .iter()
             .any(|input| input.path.ends_with("kcu105.xdc") && !input.candidate));
 
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn checkout_overlay_pairs_packages_and_excludes_git_metadata() {
+        let base = temp_dir("checkout-overlay");
+        let root = base.join("heris-soc");
+        let aegis = base.join("aegisrtl");
+        let source = root.join(".bender/git/checkouts/core-source/rtl");
+        let destination = aegis.join(".bender/git/checkouts/core-destination/rtl");
+        fs::create_dir_all(source.parent().unwrap().join(".git")).unwrap();
+        fs::create_dir_all(destination.parent().unwrap().join(".git")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(
+            source.parent().unwrap().join("Bender.yml"),
+            "package:\n  name: Core\n",
+        )
+        .unwrap();
+        fs::write(
+            destination.parent().unwrap().join("Bender.yml"),
+            "package:\n  name: core\n",
+        )
+        .unwrap();
+        fs::write(source.join("core.sv"), "module core; endmodule\n").unwrap();
+        fs::write(source.parent().unwrap().join(".git/source"), "root metadata\n").unwrap();
+        fs::write(
+            destination.parent().unwrap().join(".git/destination"),
+            "aegis metadata\n",
+        )
+        .unwrap();
+
+        overlay_checkout_files(&root, &aegis).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("core.sv")).unwrap(),
+            "module core; endmodule\n"
+        );
+        assert!(destination.parent().unwrap().join(".git/destination").is_file());
+        assert!(!destination.parent().unwrap().join(".git/source").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn modified_root_checkout_is_not_a_clean_overlay_source() {
+        let base = temp_dir("dirty-overlay-source");
+        let root = base.join("heris-soc");
+        let checkout = root.join(".bender/git/checkouts/core-source");
+        fs::create_dir_all(&checkout).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(checkout.join("untracked.sv"), "module dirty; endmodule\n").unwrap();
+
+        assert!(!root_checkouts_are_clean_and_complete(&root).unwrap());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modified_root_checkout_is_left_untouched_while_aegis_uses_remote_checkout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("dirty-overlay-remote");
+        let root = base.join("heris-soc");
+        let aegis = base.join("aegisrtl");
+        let checkout = root.join(".bender/git/checkouts/core-source");
+        let bin = base.join("fake-bender");
+        let log = base.join("calls.log");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&aegis).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(checkout.join("untracked.sv"), "module dirty; endmodule\n").unwrap();
+        fs::write(
+            aegis.join("Bender.lock"),
+            "packages:\n  core:\n    revision: abc\n    source:\n      Git: ssh://ihep/core.git\n",
+        )
+        .unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmkdir -p .bender/git/checkouts/core-aegis\nprintf 'package:\\n  name: core\\n' > .bender/git/checkouts/core-aegis/Bender.yml\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        materialize_aegis_checkouts(&bin, &root, &aegis).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\ncheckout\n"
+        );
+        assert!(checkout.join("untracked.sv").is_file());
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -968,8 +1240,47 @@ mod tests {
         fs::create_dir_all(root.join("hw")).unwrap();
         fs::create_dir_all(root.join("target/fpga/kcu105/tcl")).unwrap();
         fs::create_dir_all(root.join("build/questasim")).unwrap();
+        fs::create_dir_all(root.join(".bender/git/checkouts/core-source/rtl")).unwrap();
         fs::create_dir_all(&aegis).unwrap();
         fs::write(root.join("hw/core.sv"), "module core; endmodule\n").unwrap();
+        fs::write(
+            root.join(".bender/git/checkouts/core-source/Bender.yml"),
+            "package:\n  name: core\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".bender/git/checkouts/core-source/rtl/core.sv"),
+            "module core_from_root_checkout; endmodule\n",
+        )
+        .unwrap();
+        let source_checkout = root.join(".bender/git/checkouts/core-source");
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&source_checkout)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["-C", source_checkout.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-C",
+                source_checkout.to_str().unwrap(),
+                "-c",
+                "user.name=Bendis Test",
+                "-c",
+                "user.email=bendis@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ])
+            .status()
+            .unwrap()
+            .success());
         fs::write(
             root.join("target/fpga/kcu105/tcl/run.tcl"),
             "set FPGA_RTL rtl\n",
@@ -987,11 +1298,10 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> '{}'
-if [ "$1" = "-d" ] && [ "$3" = "update" ]; then
-  mkdir -p "$2/.bender/git/checkouts/core-abcd/rtl"
-  printf 'package:\n  name: core\n' > "$2/.bender/git/checkouts/core-abcd/Bender.yml"
-  cp "$2/hw/core.sv" "$2/.bender/git/checkouts/core-abcd/rtl/core.sv"
-  printf 'packages:\n  core:\n    revision: abc\n    source:\n      Git: ssh://ihep/core.git\n' > "$2/Bender.lock"
+if [ "$1" = "--local" ] && [ "$2" = "--git-submodules" ] && [ "$4" = "checkout" ]; then
+  mkdir -p .bender/git/checkouts/core-abcd/rtl
+  printf 'package:\n  name: core\n' > .bender/git/checkouts/core-abcd/Bender.yml
+  printf 'module core_from_aegis_checkout; endmodule\n' > .bender/git/checkouts/core-abcd/rtl/core.sv
 elif [ "$1" = "-d" ] && [ "$3" = "script" ]; then
   printf '{{"srcs":[{{"files":["%s/.bender/git/checkouts/core-abcd/rtl/core.sv"],"metadata":"Package(core) Target(rtl)"}}]}}\n' "$2"
 elif [ "$1" = "--local" ] && [ "$2" = "update" ]; then
@@ -1011,6 +1321,8 @@ fi
 
         assert_eq!(result.status, HardeningStatus::Skipped);
         let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("--local --git-submodules false checkout"));
+        assert!(!calls.lines().any(|line| line.ends_with(" update") && !line.starts_with("--local")));
         assert!(calls.contains("script template-json -t rtl -t test -t rtl_sim"));
         assert!(calls.contains("script template-json -t fpga -t xilinx"));
         assert!(calls.lines().last().unwrap().starts_with("--local update"));
@@ -1020,6 +1332,10 @@ fi
         assert!(root_bender.contains("ssh://ihep/core.git"));
         assert!(root_bender.contains("../aegisrtl/hw/core.sv"));
         assert!(root_overrides.contains("../aegisrtl/.bender"));
+        assert_eq!(
+            fs::read_to_string(aegis.join(".bender/git/checkouts/core-abcd/rtl/core.sv")).unwrap(),
+            "module core_from_root_checkout; endmodule\n"
+        );
 
         fs::remove_dir_all(base).unwrap();
     }
