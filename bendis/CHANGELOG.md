@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.5 - 07-11-2026
+### Fixed
+- Restore the root override from `bendis_workspace/.bender.yml` before updating workspace dependencies.
+
+## 0.5.4 - 07-11-2026
+### Fixed
+- Generate complete local Path overrides while preserving dependency manifests and rebasing only root source paths.
+
+## 0.5.3 - 07-11-2026
+### Fixed
+- Match locked package names and checkout package names without ASCII case differences.
+
+## 0.5.2 - 07-11-2026
+### Fixed
+- Accept both plain paths and source annotation objects in Bender `template-json` output.
+
 ## 0.5.1 - 07-11-2026
 ### Fixed
 - Show `bendis update --hard` in the root command help.
