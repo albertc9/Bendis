@@ -50,7 +50,7 @@ struct Package {
     dependencies: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct LockFile {
     packages: BTreeMap<String, Package>,
 }
@@ -350,6 +350,11 @@ pub fn convert(
         .context("Failed to read bendis_workspace/Bender.lock")?;
     let mut lock_data: LockFile = serde_yaml::from_str(&lock_content)
         .context("Failed to parse Bender.lock")?;
+    normalize_lock_paths(&mut lock_data, bendis_dir, root_dir)?;
+    let workspace_lock = serde_yaml::to_string(&lock_data)
+        .context("Failed to serialize normalized bendis_workspace/Bender.lock")?;
+    fs::write(&lock_path, workspace_lock)
+        .context("Failed to write normalized bendis_workspace/Bender.lock")?;
 
     let yml_content = fs::read_to_string(&yml_path)
         .context("Failed to read bendis_workspace/Bender.yml")?;
@@ -373,7 +378,8 @@ pub fn convert(
     let updated_bender_yml = update_bender_yml_overrides(&bender_yml_text, &existing_overrides, &missing_deps);
     let mut effective_overrides = existing_overrides;
     effective_overrides.extend(missing_deps);
-    for (package, package_info) in &mut lock_data.packages {
+    let mut root_lock_data = lock_data.clone();
+    for (package, package_info) in &mut root_lock_data.packages {
         let Some(override_info) = effective_overrides.get(package) else {
             continue;
         };
@@ -384,8 +390,7 @@ pub fn convert(
             package_info.source = Source::Git(git_url.clone());
         }
     }
-    normalize_lock_paths(&mut lock_data, bendis_dir, root_dir)?;
-    let updated_lock = serde_yaml::to_string(&lock_data)
+    let updated_lock = serde_yaml::to_string(&root_lock_data)
         .context("Failed to serialize converted Bender.lock")?;
 
     let root_yml_path = root_dir.join("Bender.yml");
@@ -503,6 +508,14 @@ mod tests {
             "git@code.ihep.ac.cn:heris/heris-platform/helper.git"
         );
         assert_eq!(lock["packages"]["helper"]["revision"], "def456");
+        let workspace_lock: Value = serde_yaml::from_str(
+            &fs::read_to_string(workspace.join("Bender.lock")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_lock["packages"]["core"]["source"]["Git"],
+            "https://github.com/pulp-platform/core.git"
+        );
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -571,6 +584,14 @@ mod tests {
             serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
         assert_eq!(
             lock["packages"]["gpio"]["source"]["Path"],
+            "hw/vendored_ips/gpio"
+        );
+        let workspace_lock: Value = serde_yaml::from_str(
+            &fs::read_to_string(workspace.join("Bender.lock")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_lock["packages"]["gpio"]["source"]["Path"],
             "hw/vendored_ips/gpio"
         );
         fs::remove_dir_all(base).unwrap();
