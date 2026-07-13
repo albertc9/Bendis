@@ -16,6 +16,16 @@ const GENERATED_ENTRIES: &[&str] = &[
     "target",
     ".aegis",
 ];
+const PROTECTED_AEGIS_ENTRIES: &[&str] = &[
+    ".git",
+    ".gitignore",
+    "README.md",
+    "LICENSE",
+    "scripts",
+    "src",
+    "config",
+    "notes",
+];
 
 #[derive(Debug, Serialize)]
 pub struct EffectiveRtlManifest {
@@ -460,6 +470,12 @@ pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
 
     let local_dirs = local_directory_set(&root.join("Bender.lock"))?;
     for entry in GENERATED_ENTRIES {
+        remove_generated_entry(&aegis, entry)?;
+    }
+    for entry in &local_dirs {
+        if PROTECTED_AEGIS_ENTRIES.contains(&entry.as_str()) {
+            bail!("local dependency directory conflicts with AegisRTL tool content: {entry}");
+        }
         remove_generated_entry(&aegis, entry)?;
     }
     seed_missing_databases(&root, &aegis)?;
@@ -918,6 +934,7 @@ mod tests {
         fs::create_dir_all(aegis.join("scripts")).unwrap();
         fs::create_dir_all(aegis.join(".bender/git/db/core")).unwrap();
         fs::create_dir_all(aegis.join(".bender/git/checkouts/old")).unwrap();
+        fs::create_dir_all(aegis.join("sw/runtime")).unwrap();
         fs::write(root.join("hw/rtl/core.sv"), "module core; endmodule\n").unwrap();
         fs::write(root.join("target/sim/tb.sv"), "module tb; endmodule\n").unwrap();
         fs::write(root.join("sw/runtime/start.S"), "nop\n").unwrap();
@@ -932,6 +949,7 @@ mod tests {
         fs::write(aegis.join("scripts/harden.sh"), "#!/bin/sh\n").unwrap();
         fs::write(aegis.join(".bender/git/db/core/object"), "cached\n").unwrap();
         fs::write(aegis.join(".bender/git/checkouts/old/data"), "stale\n").unwrap();
+        fs::write(aegis.join("sw/runtime/stale.S"), "stale\n").unwrap();
         fs::write(aegis.join("Bender.lock"), "stale\n").unwrap();
 
         let copied = prepare_workspace(&root, &aegis).unwrap();
@@ -943,6 +961,7 @@ mod tests {
         );
         assert!(aegis.join("target/sim/tb.sv").is_file());
         assert!(aegis.join("sw/runtime/start.S").is_file());
+        assert!(!aegis.join("sw/runtime/stale.S").exists());
         assert!(aegis.join("scripts/harden.sh").is_file());
         assert!(aegis.join(".bender/git/db/core/object").is_file());
         assert_eq!(
@@ -955,6 +974,29 @@ mod tests {
             fs::read_to_string(root.join("Bender.lock")).unwrap()
         );
 
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn prepare_workspace_does_not_replace_aegis_tool_directories() {
+        let base = temp_dir("protected-local-directory");
+        let root = base.join("heris-soc");
+        let aegis = base.join("aegisrtl");
+        fs::create_dir_all(root.join("scripts/ip")).unwrap();
+        fs::create_dir_all(aegis.join("scripts")).unwrap();
+        fs::write(root.join("Bender.yml"), "package:\n  name: root\n").unwrap();
+        fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(
+            root.join("Bender.lock"),
+            "packages:\n  ip:\n    source:\n      Path: scripts/ip\n",
+        )
+        .unwrap();
+        fs::write(aegis.join("scripts/harden.sh"), "#!/bin/sh\n").unwrap();
+
+        let error = prepare_workspace(&root, &aegis).unwrap_err().to_string();
+
+        assert!(error.contains("conflicts with AegisRTL tool content: scripts"));
+        assert!(aegis.join("scripts/harden.sh").is_file());
         fs::remove_dir_all(base).unwrap();
     }
 
