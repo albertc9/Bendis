@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.7 - 07-12-2026
+### Fixed
+- Normalize project-local absolute Path entries from Bender lock files before preparing AegisRTL.
+- Keep generated mirror and hardening configuration free of machine-specific local paths.
+
 ## 0.5.6 - 07-12-2026
 ### Changed
 - Reuse exact Bender lock files and local dependency caches during IHEP and AegisRTL checkout.
