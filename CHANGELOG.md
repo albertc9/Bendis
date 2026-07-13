@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.9 - 07-12-2026
+### Fixed
+- Normalize project-local Path entries in `bendis_workspace/Bender.lock` as well as the active root lock.
+- Preserve the workspace lock's original Git sources while generating IHEP sources for the root lock.
+
 ## 0.5.8 - 07-12-2026
 ### Fixed
 - Resolve relative project and workspace directories before normalizing absolute Path entries.
