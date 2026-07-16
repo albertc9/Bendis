@@ -9,6 +9,12 @@ use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
 use crate::utils::config::{self, BendisConfig};
 
+#[derive(Default)]
+struct ConflictCleanupResult {
+    removed: usize,
+    preserved: Vec<String>,
+}
+
 pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
@@ -60,9 +66,6 @@ pub fn run(hard: bool) -> Result<()> {
     // Step 3: Run format converter
     println!("  Converting URLs...");
     let configs_changed = format::convert(&bendis_dir, &root_dir)?;
-    let needs_update = configs_changed
-        || !root_dir.join("Bender.lock").exists()
-        || !root_dir.join(".bender").exists();
 
     // Step 4: Ensure bendis_workspace/.gitignore has required entries (hw/, target/)
     println!("  Updating bendis_workspace/.gitignore...");
@@ -72,15 +75,14 @@ pub fn run(hard: bool) -> Result<()> {
     println!("  Updating root .gitignore...");
     config::ensure_root_gitignore_excludes_hw_target()?;
 
-    // Step 6: Check if files changed, run bender update if needed
+    // Step 6: Materialize the converted exact lock without resolving versions again.
     println!("  Checking for changes...");
-    if needs_update {
-        println!("  Detected changes, updating dependencies...");
-        cleanup_root_files(&root_dir, hard)?;
-        run_bender_update_in_root()?;
+    if configs_changed {
+        println!("  Detected changes, checking out dependencies...");
     } else {
-        println!("  No changes detected, skipping bender update");
+        println!("  No changes detected, checking local dependency cache...");
     }
+    run_bender_checkout_in_root(&root_dir, Path::new("bender"))?;
 
     // Step 7: Clean up based on storage_saving_mode
     println!("  Cleaning up cache...");
@@ -103,24 +105,45 @@ pub fn run(hard: bool) -> Result<()> {
 
     if hard {
         println!("Preparing AegisRTL workspace...");
-        let result = hardening::run(&root_dir)?;
-        match result.status {
-            HardeningStatus::Completed => {
-                println!(
-                    "Hardening completed. Changed RTL files: {}",
-                    result.changed_files.len()
-                );
+        let result = match hardening::run(&root_dir) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("Hardening failed; local RTL dependencies were not activated");
+                return Err(error);
             }
-            HardeningStatus::Skipped => {
-                println!("Hardening skipped: aegisrtl/scripts/harden.sh was not found");
-            }
+        };
+        for message in hardening_completion_messages(&result) {
+            println!("{message}");
         }
-        println!("Hardened RTL dependencies activated");
+    }
+
+    let cleanup = cleanup_generated_conflict_copies(&root_dir, &bendis_dir, hard)?;
+    if cleanup.removed > 0 {
+        println!("Removed generated conflict copies: {}", cleanup.removed);
+    }
+    for path in cleanup.preserved {
+        eprintln!("Warning: possible workspace conflict copy was not removed: {path}");
     }
 
     println!("Done");
 
     Ok(())
+}
+
+fn hardening_completion_messages(result: &hardening::HardeningResult) -> Vec<String> {
+    match result.status {
+        HardeningStatus::Completed => vec![
+            format!(
+                "Hardening completed. Changed RTL files: {}",
+                result.changed_files.len()
+            ),
+            "Hardened RTL dependencies activated".to_string(),
+        ],
+        HardeningStatus::Skipped => vec![
+            "Hardening skipped: aegisrtl/scripts/harden.sh was not found".to_string(),
+            "Local RTL dependencies activated without hardening".to_string(),
+        ],
+    }
 }
 
 fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path) -> Result<()> {
@@ -215,89 +238,61 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_root_files(root_dir: &Path, preserve_bender_cache: bool) -> Result<()> {
-    // Remove old Bender.lock if exists
-    let old_lock = root_dir.join("Bender.lock");
-    if old_lock.exists() {
-        fs::remove_file(&old_lock).context("Failed to remove old Bender.lock")?;
+fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
+    let local = Command::new(bender)
+        .args(["--local", "--git-submodules", "false", "checkout"])
+        .current_dir(root_dir)
+        .output()
+        .context("Failed to run bender. Is bender installed and in PATH?")?;
+    if local.status.success() && checkouts_have_complete_submodules(root_dir)? {
+        return Ok(());
     }
 
-    // Remove old .bender/ directory if exists
-    let old_bender_dir = root_dir.join(".bender");
-    if old_bender_dir.exists() && !preserve_bender_cache {
-        fs::remove_dir_all(&old_bender_dir).context("Failed to remove old .bender/ directory")?;
+    println!("  Local checkout could not be completed; retrying with remote access");
+    let remote = Command::new(bender)
+        .arg("checkout")
+        .current_dir(root_dir)
+        .output()
+        .context("Failed to retry bender checkout with remote access")?;
+    if !remote.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&remote.stdout));
+        eprint!("{}", String::from_utf8_lossy(&remote.stderr));
+        bail!("bender checkout failed in root directory");
     }
-
+    if !checkouts_have_complete_submodules(root_dir)? {
+        bail!("bender checkout did not produce complete dependency submodules");
+    }
     Ok(())
 }
 
-fn run_bender_update_in_root() -> Result<()> {
-    let mut cmd = Command::new("bender");
-    cmd.arg("update");
-
-    // Always capture output for error logging
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .context("Failed to run bender in root directory")?;
-
-    // Capture stdout and stderr
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut stderr_reader = BufReader::new(stderr);
-
-    let mut log_buffer = Vec::new();
-    let mut line = String::new();
-
-    // Read stdout (always visible for root bender update)
-    while stdout_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        print!("{}", line);
-        log_buffer.push(line.clone());
-        line.clear();
+fn checkouts_have_complete_submodules(root_dir: &Path) -> Result<bool> {
+    let checkouts = root_dir.join(".bender/git/checkouts");
+    if !checkouts.is_dir() {
+        return Ok(true);
     }
-
-    // Read stderr (always visible for root bender update)
-    while stderr_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        eprint!("{}", line);
-        log_buffer.push(line.clone());
-        line.clear();
-    }
-
-    let status = child.wait().context("Failed to wait for bender process")?;
-
-    if !status.success() {
-        // Display simple error message with full log
-        eprintln!(
-            "\n{}",
-            "Error: bender update failed in root directory".red()
-        );
-        eprintln!("\nCommand output:");
-        for log_line in &log_buffer {
-            eprint!("{}", log_line);
+    for entry in fs::read_dir(&checkouts)
+        .with_context(|| format!("Failed to read {}", checkouts.display()))?
+    {
+        let path = entry?.path();
+        if !path.is_dir() || !path.join(".git").exists() {
+            continue;
         }
-
-        // Check for specific fetch/version error pattern
-        let has_fetch_error = log_buffer.iter().any(|line| {
-            line.contains("Fetching Dependency")
-                && line.contains("cannot satisfy requirement")
-                && line.contains("may need fetch")
-        });
-
-        if has_fetch_error {
-            eprintln!("\n{}", "Possible solution:".yellow());
-            eprintln!("  1. Delete {} directory", ".bender/".cyan());
-            eprintln!("  2. Check your internet connection");
-            eprintln!("  3. Run {} again", "bendis update".cyan());
+        let submodules = Command::new("git")
+            .args(["submodule", "status", "--recursive"])
+            .current_dir(&path)
+            .output()
+            .with_context(|| format!("Failed to inspect submodules in {}", path.display()))?;
+        if !submodules.status.success()
+            || submodules
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .any(|line| line.first() != Some(&b' '))
+        {
+            return Ok(false);
         }
-
-        bail!("error: bender update in root directory failed");
     }
-
-    Ok(())
+    Ok(true)
 }
 
 fn cleanup_bendis_workspace_bender_dir(bendis_dir: &Path, full_cleanup: bool) -> Result<()> {
@@ -343,12 +338,198 @@ fn verify_completion(root_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cleanup_generated_conflict_copies(
+    root_dir: &Path,
+    bendis_dir: &Path,
+    hard: bool,
+) -> Result<ConflictCleanupResult> {
+    let mut result = ConflictCleanupResult::default();
+    for canonical in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+        result.removed += remove_numbered_file_copies(root_dir, canonical)?;
+    }
+    result.removed += remove_numbered_file_copies(bendis_dir, "Bender.lock")?;
+    for canonical in ["Bender.yml", ".bender.yml"] {
+        for path in numbered_file_copies(bendis_dir, canonical)? {
+            let directory = bendis_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("bendis_workspace");
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap();
+            result.preserved.push(format!("{directory}/{file_name}"));
+        }
+    }
+    if hard {
+        let root = root_dir
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", root_dir.display()))?;
+        let aegis = root
+            .parent()
+            .context("project root has no parent directory")?
+            .join("aegisrtl");
+        for canonical in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+            result.removed += remove_numbered_file_copies(&aegis, canonical)?;
+        }
+    }
+    result.preserved.sort();
+    Ok(result)
+}
+
+fn remove_numbered_file_copies(directory: &Path, canonical: &str) -> Result<usize> {
+    let copies = numbered_file_copies(directory, canonical)?;
+    for path in &copies {
+        fs::remove_file(path)?;
+    }
+    Ok(copies.len())
+}
+
+fn numbered_file_copies(directory: &Path, canonical: &str) -> Result<Vec<std::path::PathBuf>> {
+    if !directory.join(canonical).is_file() {
+        return Ok(Vec::new());
+    }
+
+    let (stem, extension) = canonical
+        .rsplit_once('.')
+        .context("generated file name has no extension")?;
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(directory)
+        .with_context(|| format!("Failed to scan {}", directory.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(number) = file_name
+            .strip_prefix(stem)
+            .and_then(|suffix| suffix.strip_prefix(' '))
+            .and_then(|suffix| suffix.strip_suffix(&format!(".{extension}")))
+        else {
+            continue;
+        };
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let mut digits = number.bytes();
+        if digits
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit() && byte != b'0')
+            && digits.all(|byte| byte.is_ascii_digit())
+            && metadata.file_type().is_file()
+        {
+            copies.push(entry.path());
+        }
+    }
+    copies.sort();
+    Ok(copies)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::restore_root_override_for_workspace_update;
+    use super::{
+        cleanup_generated_conflict_copies, hardening_completion_messages,
+        restore_root_override_for_workspace_update, run_bender_checkout_in_root,
+    };
+    use crate::commands::hardening::{HardeningResult, HardeningStatus};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn successful_update_removes_numbered_root_override_copy() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(root.join(".bender 2.yml"), "stale\n").unwrap();
+
+        let result = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+
+        assert_eq!(result.removed, 1);
+        assert!(root.join(".bender.yml").is_file());
+        assert!(!root.join(".bender 2.yml").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_workspace_lock_copy_but_preserves_workspace_config_copy() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("Bender.lock"), "packages: {}\n").unwrap();
+        fs::write(workspace.join("Bender 2.lock"), "stale\n").unwrap();
+        fs::write(workspace.join("Bender.yml"), "dependencies: {}\n").unwrap();
+        fs::write(workspace.join("Bender 2.yml"), "possible user changes\n").unwrap();
+
+        let result = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+
+        assert_eq!(result.removed, 1);
+        assert_eq!(result.preserved, vec!["bendis_workspace/Bender 2.yml"]);
+        assert!(!workspace.join("Bender 2.lock").exists());
+        assert!(workspace.join("Bender 2.yml").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hard_cleanup_removes_numbered_aegis_generated_file_copy() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root = base.join("heris-soc");
+        let workspace = root.join("bendis_workspace");
+        let aegis = base.join("aegisrtl");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&aegis).unwrap();
+        fs::write(aegis.join("Bender.lock"), "packages: {}\n").unwrap();
+        fs::write(aegis.join("Bender 3.lock"), "stale\n").unwrap();
+
+        let normal = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+        assert_eq!(normal.removed, 0);
+        assert!(aegis.join("Bender 3.lock").is_file());
+
+        let hard = cleanup_generated_conflict_copies(&root, &workspace, true).unwrap();
+        assert_eq!(hard.removed, 1);
+        assert!(!aegis.join("Bender 3.lock").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_ignores_non_conflict_names_directories_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let workspace = root.join("bendis_workspace");
+        fs::create_dir_all(root.join("Bender 4.yml")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(root.join("Bender.yml"), "dependencies: {}\n").unwrap();
+        fs::write(root.join("Bender 02.yml"), "keep\n").unwrap();
+        fs::write(root.join("Bender copy.yml"), "keep\n").unwrap();
+        symlink(root.join("Bender.yml"), root.join("Bender 5.yml")).unwrap();
+
+        let result = cleanup_generated_conflict_copies(&root, &workspace, false).unwrap();
+
+        assert_eq!(result.removed, 0);
+        assert!(root.join("Bender 02.yml").is_file());
+        assert!(root.join("Bender copy.yml").is_file());
+        assert!(root.join("Bender 4.yml").is_dir());
+        assert!(fs::symlink_metadata(root.join("Bender 5.yml"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn workspace_update_restores_root_override_before_running_bender() {
@@ -377,5 +558,88 @@ mod tests {
             fs::read_to_string(workspace.join(".bender.yml")).unwrap()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_uses_local_cache_without_removing_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-checkout-{nonce}"));
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(root.join(".bender/git/db/core")).unwrap();
+        fs::write(root.join(".bender/git/db/core/marker"), "keep\n").unwrap();
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\n"
+        );
+        assert!(root.join(".bender/git/db/core/marker").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_retries_once_with_remote_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-retry-{nonce}"));
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != \"--local\" ]\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\ncheckout\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skipped_hardening_reports_unmodified_local_rtl_activation() {
+        let result = HardeningResult {
+            status: HardeningStatus::Skipped,
+            changed_files: Vec::new(),
+        };
+
+        assert_eq!(
+            hardening_completion_messages(&result),
+            vec![
+                "Hardening skipped: aegisrtl/scripts/harden.sh was not found".to_string(),
+                "Local RTL dependencies activated without hardening".to_string(),
+            ]
+        );
     }
 }

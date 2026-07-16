@@ -4,6 +4,45 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.12 - 07-12-2026
+### Fixed
+- Remove numbered conflict copies of generated Bender configuration and lock files after a successful update.
+- Preserve and report numbered configuration copies in `bendis_workspace/` because they may contain user changes.
+
+## 0.5.11 - 07-12-2026
+### Changed
+- Replace generated local dependency directories instead of merging with content from earlier hardening runs.
+- Reject local dependency directories that conflict with tracked AegisRTL tool content.
+
+## 0.5.10 - 07-12-2026
+### Changed
+- Sort generated dependency overrides by package name for deterministic Bender configuration output.
+- Keep dependency-only Git diffs stable across repeated updates.
+
+## 0.5.9 - 07-12-2026
+### Fixed
+- Normalize project-local Path entries in `bendis_workspace/Bender.lock` as well as the active root lock.
+- Preserve the workspace lock's original Git sources while generating IHEP sources for the root lock.
+
+## 0.5.8 - 07-12-2026
+### Fixed
+- Resolve relative project and workspace directories before normalizing absolute Path entries.
+- Handle Bender lock paths correctly when Bendis is run from `heris-soc/` with `root_dir` set to `.`.
+
+## 0.5.7 - 07-12-2026
+### Fixed
+- Normalize project-local absolute Path entries from Bender lock files before preparing AegisRTL.
+- Keep generated mirror and hardening configuration free of machine-specific local paths.
+
+## 0.5.6 - 07-12-2026
+### Changed
+- Reuse exact Bender lock files and local dependency caches during IHEP and AegisRTL checkout.
+- Preserve the root Bender cache and AegisRTL Git databases across updates.
+
+### Fixed
+- Report skipped and failed hardening without describing unmodified RTL as hardened.
+- Pair dependency checkouts by package name without copying Git metadata or path-specific checkout suffixes.
+
 ## 0.5.5 - 07-11-2026
 ### Fixed
 - Restore the root override from `bendis_workspace/.bender.yml` before updating workspace dependencies.

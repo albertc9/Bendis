@@ -1,13 +1,28 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{HashMap, HashSet};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 enum Source {
     Git(String),
     Path(String),
+}
+
+impl Serialize for Source {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Source::Git(url) => map.serialize_entry("Git", url)?,
+            Source::Path(path) => map.serialize_entry("Path", path)?,
+        }
+        map.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for Source {
@@ -35,9 +50,9 @@ struct Package {
     dependencies: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct LockFile {
-    packages: HashMap<String, Package>,
+    packages: BTreeMap<String, Package>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -259,7 +274,14 @@ fn generate_overrides_lines(all_overrides: &HashMap<String, HashMap<String, serd
     }
 
     let mut lines = Vec::new();
-    for (name, dep_info) in all_overrides {
+    let mut names: Vec<&String> = all_overrides.keys().collect();
+    names.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    for name in names {
+        let dep_info = &all_overrides[name];
         lines.push(format_dependency_line(name, dep_info, max_name_len, max_url_len));
     }
 
@@ -333,8 +355,13 @@ pub fn convert(
 
     let lock_content = fs::read_to_string(&lock_path)
         .context("Failed to read bendis_workspace/Bender.lock")?;
-    let lock_data: LockFile = serde_yaml::from_str(&lock_content)
+    let mut lock_data: LockFile = serde_yaml::from_str(&lock_content)
         .context("Failed to parse Bender.lock")?;
+    normalize_lock_paths(&mut lock_data, bendis_dir, root_dir)?;
+    let workspace_lock = serde_yaml::to_string(&lock_data)
+        .context("Failed to serialize normalized bendis_workspace/Bender.lock")?;
+    fs::write(&lock_path, workspace_lock)
+        .context("Failed to write normalized bendis_workspace/Bender.lock")?;
 
     let yml_content = fs::read_to_string(&yml_path)
         .context("Failed to read bendis_workspace/Bender.yml")?;
@@ -356,11 +383,29 @@ pub fn convert(
 
     // Update .bender.yml
     let updated_bender_yml = update_bender_yml_overrides(&bender_yml_text, &existing_overrides, &missing_deps);
+    let mut effective_overrides = existing_overrides;
+    effective_overrides.extend(missing_deps);
+    let mut root_lock_data = lock_data.clone();
+    for (package, package_info) in &mut root_lock_data.packages {
+        let Some(override_info) = effective_overrides.get(package) else {
+            continue;
+        };
+        let Some(serde_yaml::Value::String(git_url)) = override_info.get("git") else {
+            continue;
+        };
+        if matches!(package_info.source, Source::Git(_)) {
+            package_info.source = Source::Git(git_url.clone());
+        }
+    }
+    let updated_lock = serde_yaml::to_string(&root_lock_data)
+        .context("Failed to serialize converted Bender.lock")?;
 
     let root_yml_path = root_dir.join("Bender.yml");
     let output_path = root_dir.join(".bender.yml");
+    let root_lock_path = root_dir.join("Bender.lock");
     let changed = fs::read_to_string(&root_yml_path).ok().as_deref() != Some(&yml_content)
-        || fs::read_to_string(&output_path).ok().as_deref() != Some(&updated_bender_yml);
+        || fs::read_to_string(&output_path).ok().as_deref() != Some(&updated_bender_yml)
+        || fs::read_to_string(&root_lock_path).ok().as_deref() != Some(&updated_lock);
 
     fs::write(&root_yml_path, &yml_content)
         .context("Failed to copy Bender.yml to root")?;
@@ -368,13 +413,48 @@ pub fn convert(
     // Write to root
     fs::write(&output_path, updated_bender_yml)
         .context("Failed to write .bender.yml to root")?;
+    fs::write(&root_lock_path, updated_lock)
+        .context("Failed to write Bender.lock to root")?;
 
     Ok(changed)
 }
 
+fn normalize_lock_paths(lock: &mut LockFile, bendis_dir: &Path, root_dir: &Path) -> Result<()> {
+    let bendis_dir = bendis_dir
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", bendis_dir.display()))?;
+    let root_dir = root_dir
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", root_dir.display()))?;
+    for (package, package_info) in &mut lock.packages {
+        let Source::Path(path) = &mut package_info.source else {
+            continue;
+        };
+        let absolute = Path::new(path);
+        if !absolute.is_absolute() {
+            continue;
+        }
+        let resolved = absolute
+            .canonicalize()
+            .unwrap_or_else(|_| absolute.to_path_buf());
+        let relative = resolved
+            .strip_prefix(&bendis_dir)
+            .or_else(|_| resolved.strip_prefix(&root_dir))
+            .with_context(|| {
+                format!(
+                    "local dependency path for {package} is outside the project: {path}"
+                )
+            })?;
+        *path = relative.to_string_lossy().replace('\\', "/");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::convert;
+    use super::{convert, generate_overrides_lines};
+    use serde_yaml::Value;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -395,5 +475,158 @@ mod tests {
         assert!(!convert(&workspace, &base).unwrap());
 
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn convert_writes_exact_lock_with_effective_override_sources() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-lock-convert-{nonce}"));
+        let workspace = base.join("bendis_workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            workspace.join("Bender.yml"),
+            "dependencies:\n  core: { git: 'https://github.com/pulp-platform/core.git', version: 1.2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".bender.yml"),
+            "overrides:\n  core: { git: 'git@code.ihep.ac.cn:heris/heris-platform/core.git', version: 1.2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("Bender.lock"),
+            "packages:\n  core:\n    revision: abc123\n    version: 1.2.3\n    source:\n      Git: https://github.com/pulp-platform/core.git\n    dependencies:\n      - helper\n  helper:\n    revision: def456\n    version: null\n    source:\n      Git: https://github.com/pulp-platform/helper.git\n    dependencies: []\n",
+        )
+        .unwrap();
+
+        convert(&workspace, &base).unwrap();
+
+        let lock_text = fs::read_to_string(base.join("Bender.lock")).unwrap();
+        assert!(lock_text.find("  core:").unwrap() < lock_text.find("  helper:").unwrap());
+        let lock: Value = serde_yaml::from_str(&lock_text).unwrap();
+        assert_eq!(
+            lock["packages"]["core"]["source"]["Git"],
+            "git@code.ihep.ac.cn:heris/heris-platform/core.git"
+        );
+        assert_eq!(lock["packages"]["core"]["revision"], "abc123");
+        assert_eq!(lock["packages"]["core"]["version"], "1.2.3");
+        assert_eq!(lock["packages"]["core"]["dependencies"][0], "helper");
+        assert_eq!(
+            lock["packages"]["helper"]["source"]["Git"],
+            "git@code.ihep.ac.cn:heris/heris-platform/helper.git"
+        );
+        assert_eq!(lock["packages"]["helper"]["revision"], "def456");
+        let workspace_lock: Value = serde_yaml::from_str(
+            &fs::read_to_string(workspace.join("Bender.lock")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_lock["packages"]["core"]["source"]["Git"],
+            "https://github.com/pulp-platform/core.git"
+        );
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn convert_rebases_project_local_absolute_lock_paths() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-path-rebase-{nonce}"));
+        let workspace = base.join("bendis_workspace");
+        let gpio = base.join("hw/vendored_ips/gpio");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&gpio).unwrap();
+        fs::write(
+            workspace.join("Bender.yml"),
+            "dependencies:\n  gpio: { path: 'hw/vendored_ips/gpio' }\n",
+        )
+        .unwrap();
+        fs::write(workspace.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(
+            workspace.join("Bender.lock"),
+            format!(
+                "packages:\n  gpio:\n    revision: null\n    version: null\n    source:\n      Path: {}\n    dependencies: []\n",
+                gpio.display()
+            ),
+        )
+        .unwrap();
+
+        convert(&workspace, &base).unwrap();
+
+        let lock: Value =
+            serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
+        assert_eq!(
+            lock["packages"]["gpio"]["source"]["Path"],
+            "hw/vendored_ips/gpio"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn convert_rebases_absolute_lock_paths_with_relative_project_directories() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = PathBuf::from("target").join(format!("bendis-relative-path-{nonce}"));
+        let workspace = base.join("bendis_workspace");
+        let gpio = base.join("hw/vendored_ips/gpio");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&gpio).unwrap();
+        let absolute_gpio = gpio.canonicalize().unwrap();
+        fs::write(
+            workspace.join("Bender.yml"),
+            "dependencies:\n  gpio: { path: 'hw/vendored_ips/gpio' }\n",
+        )
+        .unwrap();
+        fs::write(workspace.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(
+            workspace.join("Bender.lock"),
+            format!(
+                "packages:\n  gpio:\n    revision: null\n    version: null\n    source:\n      Path: {}\n    dependencies: []\n",
+                absolute_gpio.display()
+            ),
+        )
+        .unwrap();
+
+        convert(&workspace, &base).unwrap();
+
+        let lock: Value =
+            serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
+        assert_eq!(
+            lock["packages"]["gpio"]["source"]["Path"],
+            "hw/vendored_ips/gpio"
+        );
+        let workspace_lock: Value = serde_yaml::from_str(
+            &fs::read_to_string(workspace.join("Bender.lock")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_lock["packages"]["gpio"]["source"]["Path"],
+            "hw/vendored_ips/gpio"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn generated_overrides_are_sorted_by_dependency_name() {
+        let mut overrides = HashMap::new();
+        for name in ["zeta", "theta", "omega", "gamma", "delta", "beta", "alpha"] {
+            overrides.insert(
+                name.to_string(),
+                HashMap::from([(
+                    "path".to_string(),
+                    Value::String(format!("hw/{name}")),
+                )]),
+            );
+        }
+
+        let lines = generate_overrides_lines(&overrides);
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim_start().split(':').next().unwrap())
+            .collect();
+
+        assert_eq!(
+            names,
+            vec!["alpha", "beta", "delta", "gamma", "omega", "theta", "zeta"]
+        );
     }
 }
