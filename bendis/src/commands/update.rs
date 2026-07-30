@@ -520,7 +520,7 @@ pub fn run(hard: bool) -> Result<()> {
     if hard {
         let normal_config = ActiveConfigSnapshot::capture(&root_dir)?;
         println!("Preparing AegisRTL workspace...");
-        let result = match hardening::run(&root_dir) {
+        let result = match hardening::run(&root_dir, &git_gate) {
             Ok(result) => result,
             Err(error) => {
                 if let Err(restore_error) = normal_config.restore(&root_dir) {

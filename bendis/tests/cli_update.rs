@@ -542,6 +542,37 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_gate_exercising_hard_update_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+if [ "${3:-}" = "script" ]; then
+  printf '{"srcs":[]}\n'
+elif [ "${1:-}" = "-d" ]; then
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+elif [ "${1:-}" = "--local" ] && [ "${2:-}" = "--git-submodules" ]; then
+  case "$PWD" in
+    */aegisrtl)
+      git clone https://github.com/pulp-platform/common_cells.git .bender/git/checkouts/core
+      ;;
+  esac
+  mkdir -p .bender/git/checkouts
+elif [ "${1:-}" = "checkout" ]; then
+  mkdir -p .bender/git/checkouts
+elif [ "${1:-}" = "--local" ] && [ "${2:-}" = "update" ]; then
+  printf 'packages: {}\n' > Bender.lock
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_stderr_saturating_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -1808,5 +1839,48 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             .base
             .join("aegisrtl/.aegis/aegisrtl-report.json")
             .is_file());
+    }
+
+    #[test]
+    fn hard_update_keeps_hardening_bender_children_behind_the_git_gate() {
+        let fixture = Fixture::new("hardening-git-gate");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\nsources:\n  - hw/core.sv\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(project.join("hw/core.sv"), "module core; endmodule\n");
+        write(
+            project.join("target/fpga/kcu105/tcl/run.tcl"),
+            "set FPGA_RTL rtl\nset FPGA_IPS ips\nset CONSTRS constraints\n",
+        );
+        fs::create_dir_all(fixture.base.join("aegisrtl")).unwrap();
+        install_path_recording_git(&fixture);
+        install_gate_exercising_hard_update_bender(&fixture);
+        install_non_candidate_mutating_hardener(&fixture);
+        let git_log = fixture.base.join("git-arguments");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .args(["update", "--hard"])
+            .current_dir(&project)
+            .env("PATH", fixture_path(&fixture))
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .env("BENDIS_TEST_GIT_LOG", &git_log)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(
+            fs::read_to_string(git_log).unwrap(),
+            "clone\n\
+             git@code.ihep.ac.cn:heris/heris-platform/common_cells.git\n\
+             .bender/git/checkouts/core\n"
+        );
     }
 }

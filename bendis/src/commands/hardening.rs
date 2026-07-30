@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use crate::source_policy::GitGateEnvironment;
+
 const GENERATED_ENTRIES: &[&str] = &[
     ".bender/git/checkouts",
     "Bender.yml",
@@ -52,11 +54,20 @@ pub struct HardeningResult {
     pub changed_files: Vec<String>,
 }
 
-pub fn run(root: &Path) -> Result<HardeningResult> {
-    run_with_bender(root, Path::new("bender"))
+pub fn run(root: &Path, git_gate: &GitGateEnvironment) -> Result<HardeningResult> {
+    run_with_bender_and_gate(root, Path::new("bender"), Some(git_gate))
 }
 
+#[cfg(test)]
 pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
+    run_with_bender_and_gate(root, bender, None)
+}
+
+fn run_with_bender_and_gate(
+    root: &Path,
+    bender: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<HardeningResult> {
     let root = root
         .canonicalize()
         .with_context(|| format!("failed to resolve project root: {}", root.display()))?;
@@ -66,14 +77,15 @@ pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
         .join("aegisrtl");
 
     prepare_workspace(&root, &aegis)?;
-    materialize_aegis_checkouts(bender, &root, &aegis)?;
+    materialize_aegis_checkouts(bender, &root, &aegis, git_gate)?;
 
     let smoke = template_json(
         bender,
         &aegis,
         &["-t", "rtl", "-t", "test", "-t", "rtl_sim"],
+        git_gate,
     )?;
-    let fpga = template_json(bender, &aegis, &["-t", "fpga", "-t", "xilinx"])?;
+    let fpga = template_json(bender, &aegis, &["-t", "fpga", "-t", "xilinx"], git_gate)?;
     let tcl = aegis.join("target/fpga/kcu105/tcl/run.tcl");
     let manifest = build_manifest(&aegis, &smoke, &fpga, &tcl)?;
     let result = execute_hardener(&aegis, &manifest)?;
@@ -86,6 +98,7 @@ pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
     }
     let mut final_update = Command::new(bender);
     final_update.args(["--local", "update"]).current_dir(&root);
+    apply_git_gate(&mut final_update, git_gate)?;
     run_command(
         &mut final_update,
         "local bender update failed in project root",
@@ -96,30 +109,49 @@ pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
     Ok(result)
 }
 
-fn materialize_aegis_checkouts(bender: &Path, root: &Path, aegis: &Path) -> Result<()> {
-    let used_remote = checkout_aegis(bender, aegis)?;
+fn apply_git_gate(command: &mut Command, git_gate: Option<&GitGateEnvironment>) -> Result<()> {
+    if let Some(git_gate) = git_gate {
+        git_gate.apply(command)?;
+    }
+    Ok(())
+}
+
+fn materialize_aegis_checkouts(
+    bender: &Path,
+    root: &Path,
+    aegis: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<()> {
+    let used_remote = checkout_aegis(bender, aegis, git_gate)?;
     if root_checkouts_are_clean_and_complete(root)? {
         overlay_checkout_files(root, aegis)?;
     } else if !used_remote {
         println!("Local dependency checkout is modified; fetching a clean checkout");
         remove_generated_entry(aegis, ".bender/git/checkouts")?;
-        checkout_aegis_remote(bender, aegis)?;
+        checkout_aegis_remote(bender, aegis, git_gate)?;
     }
     Ok(())
 }
 
-fn checkout_aegis(bender: &Path, aegis: &Path) -> Result<bool> {
+fn checkout_aegis(
+    bender: &Path,
+    aegis: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<bool> {
     let lock_path = aegis.join("Bender.lock");
     let expected_lock =
         fs::read(&lock_path).with_context(|| format!("failed to read {}", lock_path.display()))?;
-    let local = Command::new(bender)
+    let mut local = Command::new(bender);
+    local
         .args(["--local", "--git-submodules", "false", "checkout"])
-        .current_dir(aegis)
+        .current_dir(aegis);
+    apply_git_gate(&mut local, git_gate)?;
+    let local = local
         .output()
         .context("failed to run local bender checkout in AegisRTL")?;
     if !local.status.success() {
         println!("Local checkout could not be completed; retrying with remote access");
-        checkout_aegis_remote(bender, aegis)?;
+        checkout_aegis_remote(bender, aegis, git_gate)?;
         return Ok(true);
     }
     let actual_lock =
@@ -130,13 +162,18 @@ fn checkout_aegis(bender: &Path, aegis: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn checkout_aegis_remote(bender: &Path, aegis: &Path) -> Result<()> {
+fn checkout_aegis_remote(
+    bender: &Path,
+    aegis: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<()> {
     let lock_path = aegis.join("Bender.lock");
     let expected_lock =
         fs::read(&lock_path).with_context(|| format!("failed to read {}", lock_path.display()))?;
-    let remote = Command::new(bender)
-        .arg("checkout")
-        .current_dir(aegis)
+    let mut remote = Command::new(bender);
+    remote.arg("checkout").current_dir(aegis);
+    apply_git_gate(&mut remote, git_gate)?;
+    let remote = remote
         .output()
         .context("failed to retry AegisRTL checkout with remote access")?;
     if !remote.status.success() {
@@ -152,11 +189,17 @@ fn checkout_aegis_remote(bender: &Path, aegis: &Path) -> Result<()> {
     Ok(())
 }
 
-fn template_json(bender: &Path, aegis: &Path, targets: &[&str]) -> Result<String> {
+fn template_json(
+    bender: &Path,
+    aegis: &Path,
+    targets: &[&str],
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<String> {
     let mut command = Command::new(bender);
     command
         .args(["-d", &aegis.to_string_lossy(), "script", "template-json"])
         .args(targets);
+    apply_git_gate(&mut command, git_gate)?;
     let output = command
         .output()
         .context("failed to run bender script template-json")?;
@@ -1163,7 +1206,7 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&bin, permissions).unwrap();
 
-        materialize_aegis_checkouts(&bin, &root, &aegis).unwrap();
+        materialize_aegis_checkouts(&bin, &root, &aegis, None).unwrap();
 
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
