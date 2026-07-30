@@ -378,6 +378,10 @@ impl CandidateState {
             if source.is_dir() {
                 config::copy_dir_recursive(&source, &candidate_workspace.join(&directory))
                     .with_context(|| format!("Failed to stage local dependency {directory}"))?;
+                config::copy_dir_recursive(&source, &candidate_root.join(&directory))
+                    .with_context(|| {
+                        format!("Failed to stage root local dependency {directory}")
+                    })?;
             }
         }
 

@@ -264,6 +264,27 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_local_source_checking_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+if [ "${1:-}" = "-d" ]; then
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
+  test -f hw/includes/core.sv
+  mkdir -p .bender
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_summary_git(fixture: &Fixture) {
         let executable = fixture.base.join("bin/git");
         write(
@@ -1339,6 +1360,38 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert!(stdout.contains("GitHub exception: github.com/pulp-platform/missing_core"));
         assert!(stdout.contains("Outside scope: github.com/lowRISC/opentitan"));
         assert!(!stdout.contains("IHEP: github.com/pulp-platform/common_cells"));
+    }
+
+    #[test]
+    fn candidate_checkout_contains_project_local_source_directories() {
+        let fixture = Fixture::new("candidate-local-sources");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\nsources:\n  - hw/includes/core.sv\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(
+            project.join("hw/includes/core.sv"),
+            "module core; endmodule\n",
+        );
+        install_local_source_checking_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(
+            output.status.success(),
+            "candidate checkout failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("hw/includes/core.sv")).unwrap(),
+            "module core; endmodule\n"
+        );
     }
 
     #[test]
