@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -569,9 +569,7 @@ pub fn extract_path_dependencies() -> Result<Vec<String>> {
             if let Some(deps) = yaml.get("dependencies").and_then(|v| v.as_mapping()) {
                 for (_, dep_value) in deps {
                     if let Some(path) = dep_value.get("path").and_then(|p| p.as_str()) {
-                        if let Some(top_dir) = extract_top_level_dir(path) {
-                            top_level_dirs.insert(top_dir);
-                        }
+                        top_level_dirs.insert(extract_top_level_dir(path)?);
                     }
                 }
             }
@@ -588,9 +586,7 @@ pub fn extract_path_dependencies() -> Result<Vec<String>> {
             if let Some(overrides) = yaml.get("overrides").and_then(|v| v.as_mapping()) {
                 for (_, override_value) in overrides {
                     if let Some(path) = override_value.get("path").and_then(|p| p.as_str()) {
-                        if let Some(top_dir) = extract_top_level_dir(path) {
-                            top_level_dirs.insert(top_dir);
-                        }
+                        top_level_dirs.insert(extract_top_level_dir(path)?);
                     }
                 }
             }
@@ -608,11 +604,33 @@ pub fn extract_path_dependencies() -> Result<Vec<String>> {
 }
 
 /// Extract the top-level directory from a path string
-/// E.g., "hw/padframe/pulpissimo" -> Some("hw")
-///       "target/sim/vip" -> Some("target")
-fn extract_top_level_dir(path: &str) -> Option<String> {
-    path.split('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+/// E.g., "hw/padframe/pulpissimo" -> "hw"
+///       "target/sim/vip" -> "target"
+fn extract_top_level_dir(path: &str) -> Result<String> {
+    let mut top_level = None;
+    for component in Path::new(path).components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                if top_level.is_none() {
+                    top_level = Some(name.to_string_lossy().into_owned());
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                bail!("path dependency must stay within the project: {path}");
+            }
+        }
+    }
+
+    let top_level = top_level.ok_or_else(|| {
+        anyhow::anyhow!("path dependency must stay within the project and name a directory: {path}")
+    })?;
+    if top_level == "bendis_workspace" {
+        bail!(
+            "path dependency must stay within the project and outside bendis_workspace: {path}"
+        );
+    }
+    Ok(top_level)
 }
