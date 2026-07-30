@@ -297,6 +297,149 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn update_rejects_unknown_source_policy_fields_before_starting_bender() {
+        let fixture = Fixture::new("unknown-source-policy-field");
+        let project = fixture.project();
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(
+            project.join("bendis_workspace/source-policy.toml"),
+            "version = 1\n\
+             fallback = true\n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n",
+        );
+        install_recording_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("invalid source policy") && stderr.contains("unknown field `fallback`"),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            !project.join("bender-invoked").exists(),
+            "Bender was started before source-policy validation"
+        );
+    }
+
+    #[test]
+    fn update_rejects_invalid_source_policy_declarations_before_starting_bender() {
+        let invalid_policies = [
+            (
+                "unsupported-version",
+                "version = 2\n",
+                "unsupported source policy version 2; expected 1",
+            ),
+            (
+                "missing-rewrite",
+                "version = 1\n",
+                "source policy must define one rewrite rule",
+            ),
+            (
+                "non-pulp-rewrite",
+                "version = 1\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/other/\"\n\
+                 to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n",
+                "unsupported rewrite source: github.com/other/",
+            ),
+            (
+                "non-ssh-rewrite",
+                "version = 1\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/pulp-platform/\"\n\
+                 to = \"https://code.ihep.ac.cn/heris/heris-platform/\"\n",
+                "IHEP rewrite destination must use SSH",
+            ),
+            (
+                "duplicate-rewrite",
+                "version = 1\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/pulp-platform/\"\n\
+                 to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/pulp-platform/\"\n\
+                 to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n",
+                "duplicate rewrite source: github.com/pulp-platform/",
+            ),
+            (
+                "non-pulp-exception",
+                "version = 1\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/pulp-platform/\"\n\
+                 to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+                 [[exception]]\n\
+                 repository = \"github.com/other/core\"\n\
+                 reason = \"No corresponding IHEP repository\"\n",
+                "exception is outside the governed Pulp namespace",
+            ),
+            (
+                "duplicate-exception",
+                "version = 1\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/pulp-platform/\"\n\
+                 to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+                 [[exception]]\n\
+                 repository = \"github.com/pulp-platform/core\"\n\
+                 reason = \"No corresponding IHEP repository\"\n\
+                 [[exception]]\n\
+                 repository = \"github.com/pulp-platform/core\"\n\
+                 reason = \"Still absent\"\n",
+                "duplicate source exception: github.com/pulp-platform/core",
+            ),
+            (
+                "empty-reason",
+                "version = 1\n\
+                 [[rewrite]]\n\
+                 from = \"github.com/pulp-platform/\"\n\
+                 to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+                 [[exception]]\n\
+                 repository = \"github.com/pulp-platform/core\"\n\
+                 reason = \"  \"\n",
+                "source exception reason must not be empty",
+            ),
+        ];
+
+        for (label, policy, expected_error) in invalid_policies {
+            let fixture = Fixture::new(label);
+            let project = fixture.project();
+            write(
+                project.join("bendis_workspace/Bender.yml"),
+                "package:\n  name: root\n",
+            );
+            write(
+                project.join("bendis_workspace/.bender.yml"),
+                "overrides: {}\n",
+            );
+            write(project.join("bendis_workspace/source-policy.toml"), policy);
+            install_recording_bender(&fixture);
+
+            let output = fixture.run_bendis(&["update"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert!(!output.status.success(), "{label} was accepted");
+            assert!(
+                stderr.contains(expected_error),
+                "unexpected error for {label}: {stderr}"
+            );
+            assert!(
+                !project.join("bender-invoked").exists(),
+                "Bender was started for invalid policy {label}"
+            );
+        }
+    }
+
+    #[test]
     fn hard_update_restores_normal_configuration_when_activation_fails() {
         let fixture = Fixture::new("hard-rollback");
         let project = fixture.project();

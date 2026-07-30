@@ -8,6 +8,7 @@ use std::thread;
 
 use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
+use crate::source_policy::SourcePolicy;
 use crate::utils::config::{self, BendisConfig};
 
 #[derive(Default)]
@@ -73,12 +74,14 @@ pub fn run(hard: bool) -> Result<()> {
             "error: bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
         );
     }
-    if !bendis_dir.join("source-policy.toml").is_file() {
+    let source_policy_path = bendis_dir.join("source-policy.toml");
+    if !source_policy_path.is_file() {
         bail!(
             "source policy not found: bendis_workspace/source-policy.toml\n\
              update the project repository or create the policy file"
         );
     }
+    let _source_policy = SourcePolicy::load(&source_policy_path)?;
 
     // Check bendis_workspace/.gitignore if enabled in config
     let mut gitignore_warning = None;
