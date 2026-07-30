@@ -268,6 +268,33 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
         executable
     }
 
+    fn install_submodule_recording_git(fixture: &Fixture) -> PathBuf {
+        let executable = fixture.base.join("real-bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "config" ] && [ "${2:-}" = "--file" ]; then
+  printf 'submodule.common_cells.url ../common_cells.git\n'
+  exit 0
+fi
+if [ "${1:-}" = "remote" ] && [ "${2:-}" = "get-url" ]; then
+  printf '%s\n' "$BENDIS_TEST_PARENT_DB"
+  exit 0
+fi
+if [ "${1:-}" = "-C" ] && [ "${3:-}" = "remote" ]; then
+  printf 'git@code.ihep.ac.cn:heris/heris-platform/fpnew.git\n'
+  exit 0
+fi
+printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+        executable
+    }
+
     fn install_fake_git_lfs(fixture: &Fixture, version: &str) {
         let executable = fixture.base.join("bin/git-lfs");
         write(
@@ -1066,6 +1093,55 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
             "-c\nlfs.sshtransfer=always\nlfs\npull\n"
+        );
+    }
+
+    #[test]
+    fn git_gate_resolves_relative_submodules_against_the_logical_parent_source() {
+        let fixture = Fixture::new("git-gate-relative-submodule");
+        install_source_policy(&fixture);
+        let checkout = fixture.project().join("checkout");
+        let gitmodules = "[submodule \"common_cells\"]\n\
+                          \tpath = common_cells\n\
+                          \turl = ../common_cells.git\n";
+        write(checkout.join(".gitmodules"), gitmodules);
+        let parent_db = fixture.base.join("policy-db/fpnew.git");
+        fs::create_dir_all(&parent_db).unwrap();
+        let gate = install_git_gate(&fixture);
+        let real_git = install_submodule_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        let output = Command::new(&gate)
+            .args(["submodule", "update", "--init", "--recursive"])
+            .current_dir(&checkout)
+            .env("BENDIS_GIT_GATE", "1")
+            .env(
+                "BENDIS_SOURCE_POLICY",
+                fixture
+                    .project()
+                    .join("bendis_workspace/source-policy.toml"),
+            )
+            .env("BENDIS_REAL_GIT", &real_git)
+            .env("BENDIS_TEST_PARENT_DB", &parent_db)
+            .env("BENDIS_TEST_GIT_LOG", &log)
+            .env("HOME", fixture.base.join("home"))
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "gate rejected submodule: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "-c\n\
+             submodule.common_cells.url=git@code.ihep.ac.cn:heris/heris-platform/common_cells.git\n\
+             submodule\nupdate\n--init\n--recursive\n"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join(".gitmodules")).unwrap(),
+            gitmodules
         );
     }
 

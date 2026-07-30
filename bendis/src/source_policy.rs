@@ -501,6 +501,145 @@ fn configured_lfs_url(git: &Path) -> Result<Option<String>> {
     )
 }
 
+fn git_output(git: &Path, arguments: &[&OsStr], description: &str) -> Result<Option<String>> {
+    let output = Command::new(git)
+        .args(arguments)
+        .output()
+        .with_context(|| format!("failed to {description}"))?;
+    if output.status.success() {
+        return Ok(Some(
+            String::from_utf8(output.stdout)
+                .with_context(|| format!("{description} output is not valid UTF-8"))?
+                .trim()
+                .to_string(),
+        ));
+    }
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    bail!(
+        "failed to {description}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+fn logical_parent_git_url(git: &Path) -> Result<String> {
+    let origin = git_output(
+        git,
+        &[
+            OsStr::new("remote"),
+            OsStr::new("get-url"),
+            OsStr::new("origin"),
+        ],
+        "inspect the submodule parent origin",
+    )?
+    .context("submodule parent has no origin URL")?;
+
+    let local_path = origin
+        .strip_prefix("file://")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let path = PathBuf::from(&origin);
+            if path.is_absolute() || path.starts_with(".") {
+                Some(path)
+            } else {
+                None
+            }
+        });
+    let Some(local_path) = local_path else {
+        return Ok(origin);
+    };
+
+    git_output(
+        git,
+        &[
+            OsStr::new("-C"),
+            local_path.as_os_str(),
+            OsStr::new("remote"),
+            OsStr::new("get-url"),
+            OsStr::new("origin"),
+        ],
+        "inspect the logical submodule parent source",
+    )?
+    .context("Bender database repository has no logical origin URL")
+}
+
+fn resolve_relative_git_url(parent: &str, relative: &str) -> Result<String> {
+    let (prefix, path) = if let Some(scheme) = parent.find("://") {
+        let path_start = parent[scheme + 3..]
+            .find('/')
+            .map(|offset| scheme + 3 + offset + 1)
+            .context("relative submodule parent URL has no repository path")?;
+        (&parent[..path_start], &parent[path_start..])
+    } else {
+        let separator = parent
+            .find(':')
+            .context("relative submodule parent is not a supported Git URL")?;
+        (&parent[..=separator], &parent[separator + 1..])
+    };
+
+    let mut components: Vec<_> = path
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    for component in relative.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components
+                    .pop()
+                    .context("relative submodule URL escapes its Git server root")?;
+            }
+            component => components.push(component),
+        }
+    }
+    Ok(format!("{prefix}{}", components.join("/")))
+}
+
+fn submodule_url_overrides(policy: &SourcePolicy, git: &Path) -> Result<Vec<std::ffi::OsString>> {
+    if !Path::new(".gitmodules").is_file() {
+        return Ok(Vec::new());
+    }
+    let entries = git_output(
+        git,
+        &[
+            OsStr::new("config"),
+            OsStr::new("--file"),
+            OsStr::new(".gitmodules"),
+            OsStr::new("--get-regexp"),
+            OsStr::new(r"^submodule\..*\.url$"),
+        ],
+        "inspect submodule URLs",
+    )?
+    .unwrap_or_default();
+    let mut parsed = Vec::new();
+    let mut needs_parent = false;
+    for line in entries.lines().filter(|line| !line.trim().is_empty()) {
+        let (key, url) = line
+            .split_once(char::is_whitespace)
+            .with_context(|| format!("unable to parse submodule URL: {line}"))?;
+        needs_parent |= url.starts_with("./") || url.starts_with("../");
+        parsed.push((key, url));
+    }
+    let parent = if needs_parent {
+        Some(logical_parent_git_url(git)?)
+    } else {
+        None
+    };
+
+    let mut arguments = Vec::new();
+    for (key, url) in parsed {
+        let logical = if url.starts_with("./") || url.starts_with("../") {
+            resolve_relative_git_url(parent.as_deref().expect("resolved parent URL"), url)?
+        } else {
+            url.to_string()
+        };
+        arguments.push("-c".into());
+        arguments.push(format!("{key}={}", policy.canonical_git_url(&logical)).into());
+    }
+    Ok(arguments)
+}
+
 pub fn is_git_gate_invocation() -> bool {
     env::var_os("BENDIS_GIT_GATE").as_deref() == Some(OsStr::new("1"))
         && env::args_os()
@@ -533,6 +672,12 @@ pub fn run_git_gate() -> Result<()> {
                 ],
             );
         }
+    }
+    if arguments.first().and_then(|argument| argument.to_str()) == Some("submodule")
+        && arguments.get(1).and_then(|argument| argument.to_str()) == Some("update")
+    {
+        let overrides = submodule_url_overrides(&policy, Path::new(&real_git))?;
+        arguments.splice(0..0, overrides);
     }
     let status = Command::new(real_git)
         .args(arguments)
