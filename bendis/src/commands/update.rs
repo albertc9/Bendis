@@ -340,6 +340,11 @@ struct CandidateState {
     workspace: PathBuf,
 }
 
+#[derive(Deserialize)]
+struct EffectiveBenderConfig {
+    git: String,
+}
+
 impl CandidateState {
     fn create(root: &Path, workspace: &Path) -> Result<Self> {
         let nonce = SystemTime::now()
@@ -435,6 +440,7 @@ pub fn run(hard: bool) -> Result<()> {
     println!("  Syncing hw/ and target/ directories to bendis_workspace/...");
     config::copy_root_dirs_to_bendis_workspace()?;
     let candidate = CandidateState::create(&root_dir, &bendis_dir)?;
+    verify_bender_configuration(&candidate.workspace, &git_gate)?;
 
     // Step 2: Resolve and convert entirely inside the candidate root.
     println!("  Preparing cache files (it may take long)...");
@@ -563,6 +569,33 @@ fn verify_bender_version() -> Result<()> {
         .context("failed to parse `bender --version` output")?;
     if (major, minor, patch) < (0, 32, 1) {
         bail!("Bender 0.32.1 or newer is required; found {major}.{minor}.{patch}");
+    }
+    Ok(())
+}
+
+fn verify_bender_configuration(
+    candidate_workspace: &Path,
+    git_gate: &GitGateEnvironment,
+) -> Result<()> {
+    let mut command = Command::new("bender");
+    command.arg("config").current_dir(candidate_workspace);
+    git_gate.apply(&mut command)?;
+    let output = command
+        .output()
+        .context("failed to inspect effective Bender configuration")?;
+    if !output.status.success() {
+        bail!(
+            "failed to inspect effective Bender configuration: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let config: EffectiveBenderConfig = serde_json::from_slice(&output.stdout)
+        .context("failed to parse effective Bender configuration")?;
+    if config.git != "git" {
+        bail!(
+            "Bender Git command must be the interceptable basename `git`; found {}",
+            config.git
+        );
     }
     Ok(())
 }

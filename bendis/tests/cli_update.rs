@@ -136,6 +136,7 @@ mod unix {
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${1:-}" = "-d" ]; then
   printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
 elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
@@ -155,6 +156,27 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+: > "${BENDIS_PROJECT_ROOT:-.}/bender-invoked"
+exit 0
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn install_custom_git_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then
+  printf '{"db_dir":"%s","git":"/opt/custom/git"}\n' "${BENDER_DB_DIR:-}"
+  exit 0
+fi
 : > "${BENDIS_PROJECT_ROOT:-.}/bender-invoked"
 exit 0
 "#,
@@ -207,6 +229,7 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${1:-}" = "-d" ]; then
   printf '%s\n' "${BENDER_DB_DIR:-missing}" > "${BENDIS_PROJECT_ROOT:-.}/bender-db-dir"
   git clone https://github.com/pulp-platform/common_cells.git checkout
@@ -288,6 +311,7 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${1:-}" = "-d" ]; then
   git clone https://github.com/pulp-platform/missing_core.git checkout
   cat > ./bendis_workspace/Bender.lock <<'EOF'
@@ -316,6 +340,7 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${1:-}" = "-d" ]; then
   printf 'packages:\n  partial: {}\n' > ./bendis_workspace/Bender.lock
   exit 23
@@ -352,6 +377,7 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${1:-}" = "-d" ]; then
   : > "${BENDIS_PROJECT_ROOT:-.}/bender-started"
   while [ ! -f "${BENDIS_PROJECT_ROOT:-.}/release-bender" ]; do
@@ -375,6 +401,7 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${1:-}" = "-d" ]; then
   printf '%s\n' "$$" > "${BENDIS_PROJECT_ROOT:-.}/bender-pid"
   printf 'packages:\n  interrupted: {}\n' > ./bendis_workspace/Bender.lock
@@ -397,6 +424,7 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 if [ "${3:-}" = "script" ]; then
   printf '{"srcs":[]}\n'
 elif [ "${1:-}" = "-d" ]; then
@@ -423,6 +451,7 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
 (
   i=0
   while [ "$i" -lt 4096 ]; do
@@ -737,6 +766,38 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert!(
             !project.join("bender-invoked").exists(),
             "Bender was started before Git configuration validation"
+        );
+    }
+
+    #[test]
+    fn update_rejects_a_custom_bender_git_command_before_dependency_resolution() {
+        let fixture = Fixture::new("custom-bender-git");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_custom_git_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(
+                "Bender Git command must be the interceptable basename `git`; \
+                 found /opt/custom/git"
+            ),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            !project.join("bender-invoked").exists(),
+            "Bender dependency resolution started with a custom Git command"
         );
     }
 
