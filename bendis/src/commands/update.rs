@@ -427,6 +427,7 @@ pub fn run(hard: bool) -> Result<()> {
         );
     }
     let mut source_policy = SourcePolicy::load(&source_policy_path)?;
+    verify_bender_version()?;
     let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &mut source_policy)?;
     let mut transaction = TrackedConfigurationTransaction::begin(&root_dir, &bendis_dir)?;
 
@@ -542,6 +543,42 @@ pub fn run(hard: bool) -> Result<()> {
     println!("Done");
 
     Ok(())
+}
+
+fn verify_bender_version() -> Result<()> {
+    let output = Command::new("bender")
+        .arg("--version")
+        .output()
+        .context("Failed to run bender. Is bender installed and in PATH?")?;
+    if !output.status.success() {
+        bail!(
+            "failed to query Bender version: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (major, minor, patch) = text
+        .split_whitespace()
+        .find_map(parse_bender_version)
+        .context("failed to parse `bender --version` output")?;
+    if (major, minor, patch) < (0, 32, 1) {
+        bail!("Bender 0.32.1 or newer is required; found {major}.{minor}.{patch}");
+    }
+    Ok(())
+}
+
+fn parse_bender_version(token: &str) -> Option<(u64, u64, u64)> {
+    let token = token.strip_prefix('v').unwrap_or(token);
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()?
+        .split(|character: char| !character.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor, patch))
 }
 
 fn hardening_completion_messages(result: &hardening::HardeningResult) -> Vec<String> {
