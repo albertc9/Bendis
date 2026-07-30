@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
@@ -12,6 +13,16 @@ use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
 use crate::source_policy::{GitGateEnvironment, SourcePolicy};
 use crate::utils::config::{self, BendisConfig};
+
+const TRACKED_TRANSACTION_PATHS: &[&str] = &[
+    "Bender.yml",
+    ".bender.yml",
+    "Bender.lock",
+    ".gitignore",
+    "bendis_workspace/Bender.lock",
+    "bendis_workspace/source-policy.toml",
+    "bendis_workspace/.gitignore",
+];
 
 #[derive(Default)]
 struct ConflictCleanupResult {
@@ -53,23 +64,34 @@ struct FileSnapshot {
     contents: Option<Vec<u8>>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct TransactionJournal {
+    files: Vec<TransactionJournalEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TransactionJournalEntry {
+    path: String,
+    existed: bool,
+    backup: Option<String>,
+}
+
 struct TrackedConfigurationSnapshot {
+    root: PathBuf,
     files: Vec<FileSnapshot>,
 }
 
 impl TrackedConfigurationSnapshot {
     fn capture(root: &Path, workspace: &Path) -> Result<Self> {
-        let paths = [
-            root.join("Bender.yml"),
-            root.join(".bender.yml"),
-            root.join("Bender.lock"),
-            root.join(".gitignore"),
-            workspace.join("Bender.lock"),
-            workspace.join("source-policy.toml"),
-            workspace.join(".gitignore"),
-        ];
-        let files = paths
-            .into_iter()
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", root.display()))?;
+        workspace
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", workspace.display()))?;
+        let files = TRACKED_TRANSACTION_PATHS
+            .iter()
+            .map(|relative| root.join(relative))
             .map(|path| {
                 let contents = if path.exists() {
                     Some(
@@ -82,7 +104,7 @@ impl TrackedConfigurationSnapshot {
                 Ok(FileSnapshot { path, contents })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { files })
+        Ok(Self { root, files })
     }
 
     fn restore(&self) -> Result<()> {
@@ -97,23 +119,141 @@ impl TrackedConfigurationSnapshot {
         }
         Ok(())
     }
+
+    fn journal(&self) -> Result<TransactionJournal> {
+        let files = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let path = file
+                    .path
+                    .strip_prefix(&self.root)
+                    .with_context(|| {
+                        format!("Tracked path is outside project: {}", file.path.display())
+                    })?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Ok(TransactionJournalEntry {
+                    path,
+                    existed: file.contents.is_some(),
+                    backup: file.contents.as_ref().map(|_| format!("{index}.backup")),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TransactionJournal { files })
+    }
 }
 
 struct TrackedConfigurationTransaction {
     snapshot: TrackedConfigurationSnapshot,
+    journal_path: PathBuf,
+    backup_dir: PathBuf,
     committed: bool,
 }
 
 impl TrackedConfigurationTransaction {
+    fn recover(root: &Path, workspace: &Path) -> Result<bool> {
+        let state_dir = workspace.join(".bendis");
+        let journal_path = state_dir.join("transaction.json");
+        let backup_dir = state_dir.join("transaction-backups");
+        let temporary_journal = state_dir.join("transaction.json.tmp");
+        if !journal_path.is_file() {
+            if backup_dir.exists() {
+                fs::remove_dir_all(&backup_dir)
+                    .context("Failed to remove orphaned transaction backups")?;
+            }
+            if temporary_journal.exists() {
+                fs::remove_file(&temporary_journal)
+                    .context("Failed to remove orphaned transaction journal")?;
+            }
+            return Ok(false);
+        }
+
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", root.display()))?;
+        let journal: TransactionJournal = serde_json::from_slice(
+            &fs::read(&journal_path).context("Failed to read interrupted transaction journal")?,
+        )
+        .context("Failed to parse interrupted transaction journal")?;
+        for entry in journal.files {
+            if !TRACKED_TRANSACTION_PATHS.contains(&entry.path.as_str()) {
+                bail!(
+                    "transaction journal contains an unsupported path: {}",
+                    entry.path
+                );
+            }
+            let target = root.join(&entry.path);
+            if entry.existed {
+                let backup = entry.backup.context("transaction backup name is missing")?;
+                if backup.contains('/') || backup.contains('\\') {
+                    bail!("transaction journal contains an invalid backup name");
+                }
+                let contents = fs::read(backup_dir.join(backup))
+                    .with_context(|| format!("Failed to read backup for {}", entry.path))?;
+                fs::write(&target, contents)
+                    .with_context(|| format!("Failed to recover {}", target.display()))?;
+            } else if target.exists() {
+                fs::remove_file(&target)
+                    .with_context(|| format!("Failed to recover {}", target.display()))?;
+            }
+        }
+        fs::remove_file(&journal_path).context("Failed to clear recovered transaction journal")?;
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)
+                .context("Failed to clear recovered transaction backups")?;
+        }
+        Ok(true)
+    }
+
     fn begin(root: &Path, workspace: &Path) -> Result<Self> {
+        let snapshot = TrackedConfigurationSnapshot::capture(root, workspace)?;
+        let state_dir = workspace.join(".bendis");
+        let journal_path = state_dir.join("transaction.json");
+        let temporary_journal = state_dir.join("transaction.json.tmp");
+        let backup_dir = state_dir.join("transaction-backups");
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)
+                .context("Failed to clear previous transaction backups")?;
+        }
+        fs::create_dir_all(&backup_dir).context("Failed to create transaction backup directory")?;
+
+        let journal = snapshot.journal()?;
+        for (file, entry) in snapshot.files.iter().zip(&journal.files) {
+            if let (Some(contents), Some(backup)) = (&file.contents, &entry.backup) {
+                fs::write(backup_dir.join(backup), contents)
+                    .with_context(|| format!("Failed to back up {}", entry.path))?;
+            }
+        }
+        let journal_bytes = serde_json::to_vec_pretty(&journal)
+            .context("Failed to serialize transaction journal")?;
+        fs::write(&temporary_journal, journal_bytes)
+            .context("Failed to stage transaction journal")?;
+        fs::rename(&temporary_journal, &journal_path)
+            .context("Failed to activate transaction journal")?;
+
         Ok(Self {
-            snapshot: TrackedConfigurationSnapshot::capture(root, workspace)?,
+            snapshot,
+            journal_path,
+            backup_dir,
             committed: false,
         })
     }
 
-    fn commit(&mut self) {
+    fn commit(&mut self) -> Result<()> {
+        fs::remove_file(&self.journal_path).context("Failed to commit transaction journal")?;
         self.committed = true;
+        if self.backup_dir.exists() {
+            fs::remove_dir_all(&self.backup_dir)
+                .context("Failed to remove committed transaction backups")?;
+        }
+        Ok(())
+    }
+
+    fn clear_journal(&self) {
+        let _ = fs::remove_file(&self.journal_path);
+        let _ = fs::remove_dir_all(&self.backup_dir);
     }
 }
 
@@ -121,6 +261,7 @@ impl Drop for TrackedConfigurationTransaction {
     fn drop(&mut self) {
         if !self.committed {
             let _ = self.snapshot.restore();
+            self.clear_journal();
         }
     }
 }
@@ -180,6 +321,9 @@ pub fn run(hard: bool) -> Result<()> {
         );
     }
     let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
+    if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
+        println!("Recovered an interrupted Bendis update");
+    }
     let source_policy_path = bendis_dir.join("source-policy.toml");
     if !source_policy_path.is_file() {
         bail!(
@@ -238,7 +382,7 @@ pub fn run(hard: bool) -> Result<()> {
     // Step 8: Verify
     verify_completion(&root_dir)?;
     git_gate.commit_policy_transition()?;
-    transaction.commit();
+    transaction.commit()?;
     for repository in git_gate.retired_exceptions() {
         println!("Source policy: retired GitHub exception {repository}");
     }

@@ -206,8 +206,7 @@ impl GitGateEnvironment {
         let gate_dir =
             env::temp_dir().join(format!("bendis-git-gate-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&gate_dir).context("failed to create temporary Git gate directory")?;
-        fs::copy(&executable, gate_dir.join("git"))
-            .context("failed to expose the Bendis Git gate")?;
+        expose_git_gate(&executable, &gate_dir.join("git"))?;
 
         let root = root
             .canonicalize()
@@ -272,6 +271,18 @@ impl Drop for GitGateEnvironment {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.gate_dir);
     }
+}
+
+#[cfg(unix)]
+fn expose_git_gate(executable: &Path, gate: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(executable, gate).context("failed to expose the Bendis Git gate")
+}
+
+#[cfg(not(unix))]
+fn expose_git_gate(executable: &Path, gate: &Path) -> Result<()> {
+    fs::copy(executable, gate)
+        .map(|_| ())
+        .context("failed to expose the Bendis Git gate")
 }
 
 fn find_executable(name: &str) -> Option<PathBuf> {
