@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -42,6 +42,12 @@ pub struct RewriteRule {
 pub struct SourceException {
     pub repository: String,
     pub reason: String,
+}
+
+pub struct SourcePolicySummary {
+    pub ihep: usize,
+    pub github_exceptions: Vec<String>,
+    pub outside_scope: Vec<String>,
 }
 
 impl SourcePolicy {
@@ -243,6 +249,36 @@ impl SourcePolicy {
         }
         Ok(())
     }
+
+    pub fn summarize_lock(&self, path: &Path) -> Result<SourcePolicySummary> {
+        let lock = fs::read_to_string(path).with_context(|| {
+            format!(
+                "failed to read resolved dependency graph: {}",
+                path.display()
+            )
+        })?;
+        let value: serde_yaml::Value = serde_yaml::from_str(&lock).with_context(|| {
+            format!(
+                "failed to parse resolved dependency graph: {}",
+                path.display()
+            )
+        })?;
+        let mut ihep = BTreeSet::new();
+        let mut github_exceptions = BTreeSet::new();
+        let mut outside_scope = BTreeSet::new();
+        collect_source_summary(
+            self,
+            &value,
+            &mut ihep,
+            &mut github_exceptions,
+            &mut outside_scope,
+        )?;
+        Ok(SourcePolicySummary {
+            ihep: ihep.len(),
+            github_exceptions: github_exceptions.into_iter().collect(),
+            outside_scope: outside_scope.into_iter().collect(),
+        })
+    }
 }
 
 pub struct GitGateEnvironment {
@@ -392,6 +428,71 @@ fn ihep_repository_name(url: &str) -> Option<&str> {
         return None;
     }
     Some(repository)
+}
+
+fn github_repository_identity(url: &str) -> Option<String> {
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut components = path.split('/');
+    let owner = components.next()?;
+    let repository = components.next()?;
+    if owner.is_empty() || repository.is_empty() || components.next().is_some() {
+        return None;
+    }
+    Some(format!("github.com/{owner}/{repository}"))
+}
+
+fn collect_source_summary(
+    policy: &SourcePolicy,
+    value: &serde_yaml::Value,
+    ihep: &mut BTreeSet<String>,
+    github_exceptions: &mut BTreeSet<String>,
+    outside_scope: &mut BTreeSet<String>,
+) -> Result<()> {
+    match value {
+        serde_yaml::Value::String(url) => {
+            if let Some(repository) = ihep_repository_name(url) {
+                ihep.insert(format!("{PULP_PREFIX}{repository}"));
+            } else if let Some(repository) = pulp_repository_name(url) {
+                let identity = format!("{PULP_PREFIX}{repository}");
+                if policy
+                    .exception
+                    .iter()
+                    .any(|exception| exception.repository == identity)
+                {
+                    github_exceptions.insert(identity);
+                } else {
+                    bail!("governed GitHub source remained after policy resolution: {identity}");
+                }
+            } else if let Some(identity) = github_repository_identity(url) {
+                outside_scope.insert(identity);
+            }
+        }
+        serde_yaml::Value::Sequence(values) => {
+            for value in values {
+                collect_source_summary(policy, value, ihep, github_exceptions, outside_scope)?;
+            }
+        }
+        serde_yaml::Value::Mapping(values) => {
+            for value in values.values() {
+                collect_source_summary(policy, value, ihep, github_exceptions, outside_scope)?;
+            }
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            collect_source_summary(
+                policy,
+                &tagged.value,
+                ihep,
+                github_exceptions,
+                outside_scope,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn prefixes_overlap(left: &str, right: &str) -> bool {

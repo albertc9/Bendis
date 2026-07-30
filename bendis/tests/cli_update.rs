@@ -227,6 +227,62 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_summary_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+if [ "${1:-}" = "-d" ]; then
+  cat > ./bendis_workspace/Bender.lock <<'EOF'
+packages:
+  common_cells:
+    revision: abc123
+    source:
+      Git: https://github.com/pulp-platform/common_cells.git
+    dependencies: []
+  missing_core:
+    revision: def456
+    source:
+      Git: https://github.com/pulp-platform/missing_core.git
+    dependencies: []
+  opentitan:
+    revision: fedcba
+    source:
+      Git: https://github.com/lowRISC/opentitan.git
+    dependencies: []
+EOF
+elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
+  mkdir -p .bender
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn install_summary_git(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "config" ]; then exit 1; fi
+if [ "${1:-}" = "ls-remote" ]; then
+  printf 'remote: Repository not found.\n' >&2
+  exit 128
+fi
+exit 0
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_git_gate(fixture: &Fixture) -> PathBuf {
         let gate = fixture.base.join("gate/git");
         fs::create_dir_all(gate.parent().unwrap()).unwrap();
@@ -1207,6 +1263,48 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             !project.join("Bender.yml").exists(),
             "active dependency files were committed before Git LFS validation"
         );
+    }
+
+    #[test]
+    fn successful_update_prints_a_concise_source_policy_summary() {
+        let fixture = Fixture::new("source-policy-summary");
+        let project = fixture.project();
+        write(
+            project.join("bendis_workspace/source-policy.toml"),
+            "version = 1\n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+             [[exception]]\n\
+             repository = \"github.com/pulp-platform/missing_core\"\n\
+             reason = \"No corresponding IHEP repository\"\n",
+        );
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_summary_git(&fixture);
+        install_summary_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("Source policy: 1 IHEP, 1 GitHub exception, 1 outside scope"),
+            "missing summary: {stdout}"
+        );
+        assert!(stdout.contains("GitHub exception: github.com/pulp-platform/missing_core"));
+        assert!(stdout.contains("Outside scope: github.com/lowRISC/opentitan"));
+        assert!(!stdout.contains("IHEP: github.com/pulp-platform/common_cells"));
     }
 
     #[test]

@@ -464,6 +464,7 @@ pub fn run(hard: bool) -> Result<()> {
     run_bender_checkout_in_root_with_gate(&candidate.root, Path::new("bender"), Some(&git_gate))?;
     git_gate.verify_lfs_support_in(&candidate.root)?;
     verify_completion(&candidate.root)?;
+    let source_summary = source_policy.summarize_lock(&candidate.root.join("Bender.lock"))?;
 
     // Step 4: Refuse to overwrite tracked inputs changed during resolution.
     if let Err(error) = transaction.ensure_unchanged() {
@@ -501,8 +502,20 @@ pub fn run(hard: bool) -> Result<()> {
     verify_completion(&root_dir)?;
     transaction.commit()?;
     drop(candidate);
+    println!(
+        "Source policy: {} IHEP, {} GitHub exception, {} outside scope",
+        source_summary.ihep,
+        source_summary.github_exceptions.len(),
+        source_summary.outside_scope.len()
+    );
     for repository in git_gate.retired_exceptions() {
-        println!("Source policy: retired GitHub exception {repository}");
+        println!("Switched to IHEP: {repository}");
+    }
+    for repository in &source_summary.github_exceptions {
+        println!("GitHub exception: {repository}");
+    }
+    for repository in &source_summary.outside_scope {
+        println!("Outside scope: {repository}");
     }
 
     // Display gitignore warning if there was an issue
