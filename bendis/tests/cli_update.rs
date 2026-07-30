@@ -1288,6 +1288,51 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn git_gate_applies_submodule_urls_while_checking_status() {
+        let fixture = Fixture::new("git-gate-submodule-status");
+        install_source_policy(&fixture);
+        let checkout = fixture.project().join("checkout");
+        let gitmodules = "[submodule \"common_cells\"]\n\
+                          \tpath = common_cells\n\
+                          \turl = ../common_cells.git\n";
+        write(checkout.join(".gitmodules"), gitmodules);
+        let parent_db = fixture.base.join("policy-db/fpnew.git");
+        fs::create_dir_all(&parent_db).unwrap();
+        let gate = install_git_gate(&fixture);
+        let real_git = install_submodule_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        let output = Command::new(&gate)
+            .args(["submodule", "status", "--recursive"])
+            .current_dir(&checkout)
+            .env("BENDIS_GIT_GATE", "1")
+            .env(
+                "BENDIS_SOURCE_POLICY",
+                fixture
+                    .project()
+                    .join("bendis_workspace/source-policy.toml"),
+            )
+            .env("BENDIS_REAL_GIT", &real_git)
+            .env("BENDIS_TEST_PARENT_DB", &parent_db)
+            .env("BENDIS_TEST_GIT_LOG", &log)
+            .env("HOME", fixture.base.join("home"))
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "gate rejected submodule status: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "-c\n\
+             submodule.common_cells.url=git@code.ihep.ac.cn:heris/heris-platform/common_cells.git\n\
+             submodule\nstatus\n--recursive\n"
+        );
+    }
+
+    #[test]
     fn update_rejects_an_lfs_dependency_when_git_lfs_is_too_old() {
         let fixture = Fixture::new("old-git-lfs");
         let project = fixture.project();

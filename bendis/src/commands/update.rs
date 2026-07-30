@@ -796,7 +796,7 @@ fn run_bender_checkout_in_root_with_gate(
     let local = local
         .output()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
-    if local.status.success() && incomplete_checkout_submodule(root_dir)?.is_none() {
+    if local.status.success() && incomplete_checkout_submodule(root_dir, git_gate)?.is_none() {
         return Ok(());
     }
 
@@ -825,13 +825,16 @@ fn run_bender_checkout_in_root_with_gate(
         eprint!("{}", String::from_utf8_lossy(&remote.stderr));
         bail!("bender checkout failed in root directory");
     }
-    if let Some(detail) = incomplete_checkout_submodule(root_dir)? {
+    if let Some(detail) = incomplete_checkout_submodule(root_dir, git_gate)? {
         bail!("bender checkout did not produce complete dependency submodules: {detail}");
     }
     Ok(())
 }
 
-fn incomplete_checkout_submodule(root_dir: &Path) -> Result<Option<String>> {
+fn incomplete_checkout_submodule(
+    root_dir: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<Option<String>> {
     let checkouts = root_dir.join(".bender/git/checkouts");
     if !checkouts.is_dir() {
         return Ok(None);
@@ -843,9 +846,14 @@ fn incomplete_checkout_submodule(root_dir: &Path) -> Result<Option<String>> {
         if !path.is_dir() || !path.join(".git").exists() {
             continue;
         }
-        let submodules = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args(["submodule", "status", "--recursive"])
-            .current_dir(&path)
+            .current_dir(&path);
+        if let Some(git_gate) = git_gate {
+            git_gate.apply(&mut command)?;
+        }
+        let submodules = command
             .output()
             .with_context(|| format!("Failed to inspect submodules in {}", path.display()))?;
         let package = path

@@ -781,7 +781,10 @@ pub fn run_git_gate() -> Result<()> {
         }
     }
     if arguments.first().and_then(|argument| argument.to_str()) == Some("submodule")
-        && arguments.get(1).and_then(|argument| argument.to_str()) == Some("update")
+        && matches!(
+            arguments.get(1).and_then(|argument| argument.to_str()),
+            Some("update" | "status")
+        )
     {
         let overrides = submodule_url_overrides(&policy, Path::new(&real_git))?;
         arguments.splice(0..0, overrides);
