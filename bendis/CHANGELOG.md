@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.5.13 - 07-29-2026
+### Fixed
+- Reject project-local path dependencies that escape the project or overlap `bendis_workspace/`.
+- Restore the normal active Bender configuration when hard-mode activation fails.
+- Drain Bender stdout and stderr concurrently to prevent update deadlocks.
+- Reject AegisRTL changes to non-candidate manifest inputs and missing manifest inputs.
+
+### Added
+- Add CLI integration coverage for update safety and hardening contracts.
+- Add Rust formatting, Clippy, and test checks to GitHub Actions.
+
 ## 0.5.12 - 07-12-2026
 ### Fixed
 - Remove numbered conflict copies of generated Bender configuration and lock files after a successful update.

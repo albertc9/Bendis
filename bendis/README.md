@@ -60,7 +60,7 @@ Update dependencies with:
 bendis update
 ```
 
-With Bendis 0.5.12 or later, prepare dependencies for RTL hardening and activate the
+With Bendis 0.5.13 or later, prepare dependencies for RTL hardening and activate the
 resulting local RTL by placing the `aegisrtl` repository next to the project root and running:
 
 ```bash
@@ -76,6 +76,11 @@ AegisRTL workspace is prepared. Generated dependency overrides are sorted by pac
 Generated local dependency directories are replaced on each hardening run.
 After a successful update, Bendis removes numbered conflict copies of generated Bender files.
 Possible conflict copies of editable workspace configuration are reported but not removed.
+Project-local Path dependencies must remain inside the project and outside
+`bendis_workspace/`. If hard mode fails after the normal update, Bendis restores the active
+`Bender.yml`, `.bender.yml`, and `Bender.lock`. AegisRTL may modify only manifest inputs marked
+`candidate: true`; every manifest input must remain present, non-candidate inputs must remain
+unchanged, and independent report files are allowed.
 
 #### Other commands
 

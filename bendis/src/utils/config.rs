@@ -135,8 +135,7 @@ version = \"{}\"
 }
 
 /// Get the global config file path
-/// Returns: ~/.config/bendis/config.toml on Linux/macOS
-///          %APPDATA%\bendis\config.toml on Windows
+/// Returns the platform-specific user configuration path from `dirs::config_dir()`
 pub fn get_config_path() -> Result<PathBuf> {
     let config_dir = dirs::config_dir().context("Failed to get config directory")?;
     Ok(config_dir.join("bendis").join(CONFIG_FILE_NAME))
