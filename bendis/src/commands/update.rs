@@ -471,7 +471,12 @@ pub fn run(hard: bool) -> Result<()> {
     } else {
         println!("  No changes detected, checking local dependency cache...");
     }
-    run_bender_checkout_in_root_with_gate(&candidate.root, Path::new("bender"), Some(&git_gate))?;
+    run_bender_checkout_in_root_with_gate(
+        &candidate.root,
+        Path::new("bender"),
+        Some(&git_gate),
+        true,
+    )?;
     git_gate.verify_lfs_support_in(&candidate.root)?;
     verify_completion(&candidate.root)?;
     let source_summary = source_policy.summarize_lock(&candidate.root.join("Bender.lock"))?;
@@ -506,7 +511,7 @@ pub fn run(hard: bool) -> Result<()> {
     config::ensure_root_gitignore_excludes_hw_target()?;
 
     // The candidate proved remote materialization; activate the root checkout locally.
-    run_bender_checkout_in_root_with_gate(&root_dir, Path::new("bender"), Some(&git_gate))?;
+    run_bender_checkout_in_root_with_gate(&root_dir, Path::new("bender"), Some(&git_gate), false)?;
     println!("  Cleaning up cache...");
     cleanup_bendis_workspace_bender_dir(&bendis_dir, cfg.storage_saving_mode == 1)?;
     verify_completion(&root_dir)?;
@@ -772,13 +777,14 @@ fn read_bender_lines<R: Read>(reader: R, silent: bool, stderr: bool) -> io::Resu
 
 #[cfg(test)]
 fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
-    run_bender_checkout_in_root_with_gate(root_dir, bender, None)
+    run_bender_checkout_in_root_with_gate(root_dir, bender, None, true)
 }
 
 fn run_bender_checkout_in_root_with_gate(
     root_dir: &Path,
     bender: &Path,
     git_gate: Option<&GitGateEnvironment>,
+    discard_local_checkouts_before_remote: bool,
 ) -> Result<()> {
     let mut local = Command::new(bender);
     local
@@ -790,11 +796,22 @@ fn run_bender_checkout_in_root_with_gate(
     let local = local
         .output()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
-    if local.status.success() && checkouts_have_complete_submodules(root_dir)? {
+    if local.status.success() && incomplete_checkout_submodule(root_dir)?.is_none() {
         return Ok(());
     }
 
     println!("  Local checkout could not be completed; retrying with remote access");
+    if discard_local_checkouts_before_remote {
+        let checkouts = root_dir.join(".bender/git/checkouts");
+        if checkouts.is_dir() {
+            fs::remove_dir_all(&checkouts).with_context(|| {
+                format!(
+                    "Failed to discard incomplete candidate checkouts: {}",
+                    checkouts.display()
+                )
+            })?;
+        }
+    }
     let mut remote = Command::new(bender);
     remote.arg("checkout").current_dir(root_dir);
     if let Some(git_gate) = git_gate {
@@ -808,16 +825,16 @@ fn run_bender_checkout_in_root_with_gate(
         eprint!("{}", String::from_utf8_lossy(&remote.stderr));
         bail!("bender checkout failed in root directory");
     }
-    if !checkouts_have_complete_submodules(root_dir)? {
-        bail!("bender checkout did not produce complete dependency submodules");
+    if let Some(detail) = incomplete_checkout_submodule(root_dir)? {
+        bail!("bender checkout did not produce complete dependency submodules: {detail}");
     }
     Ok(())
 }
 
-fn checkouts_have_complete_submodules(root_dir: &Path) -> Result<bool> {
+fn incomplete_checkout_submodule(root_dir: &Path) -> Result<Option<String>> {
     let checkouts = root_dir.join(".bender/git/checkouts");
     if !checkouts.is_dir() {
-        return Ok(true);
+        return Ok(None);
     }
     for entry in fs::read_dir(&checkouts)
         .with_context(|| format!("Failed to read {}", checkouts.display()))?
@@ -831,17 +848,27 @@ fn checkouts_have_complete_submodules(root_dir: &Path) -> Result<bool> {
             .current_dir(&path)
             .output()
             .with_context(|| format!("Failed to inspect submodules in {}", path.display()))?;
-        if !submodules.status.success()
-            || submodules
-                .stdout
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.is_empty())
-                .any(|line| line.first() != Some(&b' '))
+        let package = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("<unknown>");
+        if !submodules.status.success() {
+            let detail = String::from_utf8_lossy(&submodules.stderr);
+            return Ok(Some(format!("{package}: {}", detail.trim())));
+        }
+        if let Some(line) = submodules
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .find(|line| line.first() != Some(&b' '))
         {
-            return Ok(false);
+            return Ok(Some(format!(
+                "{package}: {}",
+                String::from_utf8_lossy(line)
+            )));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 fn cleanup_bendis_workspace_bender_dir(bendis_dir: &Path, full_cleanup: bool) -> Result<()> {
@@ -1174,6 +1201,50 @@ mod tests {
             fs::read_to_string(&log).unwrap(),
             "--local --git-submodules false checkout\ncheckout\n"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_removes_incomplete_candidate_before_remote_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-incomplete-{nonce}"));
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(root.join(".bender/git/db/core")).unwrap();
+        fs::write(root.join(".bender/git/db/core/marker"), "keep\n").unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = \"--local\" ]; then\n\
+                   mkdir -p .bender/git/checkouts/core/.git\n\
+                   exit 0\n\
+                 fi\n\
+                 [ ! -e .bender/git/checkouts/core ]\n\
+                 mkdir -p .bender/git/checkouts\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\ncheckout\n"
+        );
+        assert!(root.join(".bender/git/db/core/marker").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
