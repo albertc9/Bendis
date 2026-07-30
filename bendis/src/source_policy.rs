@@ -102,6 +102,14 @@ impl SourcePolicy {
         let Some(repository) = pulp_repository_name(argument) else {
             return argument.into();
         };
+        let identity = format!("{PULP_PREFIX}{repository}");
+        if self
+            .exception
+            .iter()
+            .any(|exception| exception.repository == identity)
+        {
+            return argument.into();
+        }
         format!("{}{repository}.git", self.rewrite[0].to).into()
     }
 

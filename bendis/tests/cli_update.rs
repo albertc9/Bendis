@@ -545,6 +545,56 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn git_gate_preserves_explicit_exceptions_and_out_of_scope_github_sources() {
+        let fixture = Fixture::new("git-gate-pass-through");
+        write(
+            fixture
+                .project()
+                .join("bendis_workspace/source-policy.toml"),
+            "version = 1\n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+             [[exception]]\n\
+             repository = \"github.com/pulp-platform/missing_core\"\n\
+             reason = \"No corresponding IHEP repository\"\n",
+        );
+        let gate = install_git_gate(&fixture);
+        let real_git = install_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        for source in [
+            "https://github.com/pulp-platform/missing_core.git",
+            "https://github.com/lowRISC/opentitan.git",
+        ] {
+            let output = Command::new(&gate)
+                .args(["clone", source, "checkout"])
+                .env("BENDIS_GIT_GATE", "1")
+                .env(
+                    "BENDIS_SOURCE_POLICY",
+                    fixture
+                        .project()
+                        .join("bendis_workspace/source-policy.toml"),
+                )
+                .env("BENDIS_REAL_GIT", &real_git)
+                .env("BENDIS_TEST_GIT_LOG", &log)
+                .env("HOME", fixture.base.join("home"))
+                .output()
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "gate rejected {source}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                format!("clone\n{source}\ncheckout\n")
+            );
+        }
+    }
+
+    #[test]
     fn update_runs_bender_through_the_git_gate_and_an_isolated_database() {
         let fixture = Fixture::new("update-git-gate");
         let project = fixture.project();
