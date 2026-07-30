@@ -453,7 +453,12 @@ pub fn run(hard: bool) -> Result<()> {
         &git_gate,
     )?;
     println!("  Converting URLs...");
-    let configs_changed = format::convert(&candidate.workspace, &candidate.root, &source_policy)?;
+    let configs_changed = format::convert(
+        &candidate.workspace,
+        &candidate.root,
+        &root_dir,
+        &source_policy,
+    )?;
 
     // Step 3: Materialize and verify the candidate before touching active files.
     println!("  Checking for changes...");

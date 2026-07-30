@@ -409,7 +409,12 @@ fn canonicalize_yaml_value(value: &mut serde_yaml::Value, source_policy: &Source
 }
 
 /// Main conversion function
-pub fn convert(bendis_dir: &Path, root_dir: &Path, source_policy: &SourcePolicy) -> Result<bool> {
+pub fn convert(
+    bendis_dir: &Path,
+    root_dir: &Path,
+    project_root: &Path,
+    source_policy: &SourcePolicy,
+) -> Result<bool> {
     // Read input files
     let lock_path = bendis_dir.join("Bender.lock");
     let yml_path = bendis_dir.join("Bender.yml");
@@ -419,7 +424,7 @@ pub fn convert(bendis_dir: &Path, root_dir: &Path, source_policy: &SourcePolicy)
         fs::read_to_string(&lock_path).context("Failed to read bendis_workspace/Bender.lock")?;
     let mut lock_data: LockFile =
         serde_yaml::from_str(&lock_content).context("Failed to parse Bender.lock")?;
-    normalize_lock_paths(&mut lock_data, bendis_dir, root_dir)?;
+    normalize_lock_paths(&mut lock_data, bendis_dir, root_dir, project_root)?;
     let workspace_lock = serde_yaml::to_string(&lock_data)
         .context("Failed to serialize normalized bendis_workspace/Bender.lock")?;
     fs::write(&lock_path, workspace_lock)
@@ -486,13 +491,21 @@ pub fn convert(bendis_dir: &Path, root_dir: &Path, source_policy: &SourcePolicy)
     Ok(changed)
 }
 
-fn normalize_lock_paths(lock: &mut LockFile, bendis_dir: &Path, root_dir: &Path) -> Result<()> {
+fn normalize_lock_paths(
+    lock: &mut LockFile,
+    bendis_dir: &Path,
+    root_dir: &Path,
+    project_root: &Path,
+) -> Result<()> {
     let bendis_dir = bendis_dir
         .canonicalize()
         .with_context(|| format!("Failed to resolve {}", bendis_dir.display()))?;
     let root_dir = root_dir
         .canonicalize()
         .with_context(|| format!("Failed to resolve {}", root_dir.display()))?;
+    let project_root = project_root
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", project_root.display()))?;
     for (package, package_info) in &mut lock.packages {
         let Source::Path(path) = &mut package_info.source else {
             continue;
@@ -507,6 +520,7 @@ fn normalize_lock_paths(lock: &mut LockFile, bendis_dir: &Path, root_dir: &Path)
         let relative = resolved
             .strip_prefix(&bendis_dir)
             .or_else(|_| resolved.strip_prefix(&root_dir))
+            .or_else(|_| resolved.strip_prefix(&project_root))
             .with_context(|| {
                 format!("local dependency path for {package} is outside the project: {path}")
             })?;
@@ -562,8 +576,8 @@ mod tests {
         .unwrap();
 
         let policy = source_policy(&base);
-        assert!(convert(&workspace, &base, &policy).unwrap());
-        assert!(!convert(&workspace, &base, &policy).unwrap());
+        assert!(convert(&workspace, &base, &base, &policy).unwrap());
+        assert!(!convert(&workspace, &base, &base, &policy).unwrap());
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -594,7 +608,7 @@ mod tests {
         .unwrap();
 
         let policy = source_policy(&base);
-        convert(&workspace, &base, &policy).unwrap();
+        convert(&workspace, &base, &base, &policy).unwrap();
 
         let lock_text = fs::read_to_string(base.join("Bender.lock")).unwrap();
         assert!(lock_text.find("  core:").unwrap() < lock_text.find("  helper:").unwrap());
@@ -649,7 +663,7 @@ mod tests {
         .unwrap();
 
         let policy = source_policy(&base);
-        convert(&workspace, &base, &policy).unwrap();
+        convert(&workspace, &base, &base, &policy).unwrap();
 
         let lock: Value =
             serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
@@ -688,7 +702,7 @@ mod tests {
         .unwrap();
 
         let policy = source_policy(&base);
-        convert(&workspace, &base, &policy).unwrap();
+        convert(&workspace, &base, &base, &policy).unwrap();
 
         let lock: Value =
             serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
@@ -704,6 +718,52 @@ mod tests {
             "hw/vendored_ips/gpio"
         );
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn convert_rebases_original_project_paths_inside_candidate_state() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project: PathBuf =
+            std::env::temp_dir().join(format!("bendis-candidate-path-{nonce}/heris-soc"));
+        let gpio = project.join("hw/vendored_ips/gpio");
+        let candidate = project.join("bendis_workspace/.bendis/candidate-test");
+        let workspace = candidate.join("bendis_workspace");
+        fs::create_dir_all(&gpio).unwrap();
+        fs::create_dir_all(workspace.join("hw/vendored_ips/gpio")).unwrap();
+        fs::write(
+            workspace.join("Bender.yml"),
+            "dependencies:\n  gpio: { path: 'hw/vendored_ips/gpio' }\n",
+        )
+        .unwrap();
+        fs::write(workspace.join(".bender.yml"), "overrides: {}\n").unwrap();
+        fs::write(
+            workspace.join("Bender.lock"),
+            format!(
+                "packages:\n  gpio:\n    revision: null\n    version: null\n    source:\n      Path: {}\n    dependencies: []\n",
+                gpio.display()
+            ),
+        )
+        .unwrap();
+
+        let policy = source_policy(&project);
+        convert(&workspace, &candidate, &project, &policy).unwrap();
+
+        let lock: Value =
+            serde_yaml::from_str(&fs::read_to_string(candidate.join("Bender.lock")).unwrap())
+                .unwrap();
+        assert_eq!(
+            lock["packages"]["gpio"]["source"]["Path"],
+            "hw/vendored_ips/gpio"
+        );
+        fs::remove_dir_all(
+            project
+                .parent()
+                .expect("temporary project should have a parent"),
+        )
+        .unwrap();
     }
 
     #[test]
