@@ -977,7 +977,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("bendis-conflict-root-override-{nonce}"));
         let workspace = root.join("bendis_workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
@@ -997,7 +998,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-workspace-{nonce}"));
         let workspace = root.join("bendis_workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("Bender.lock"), "packages: {}\n").unwrap();
@@ -1020,7 +1021,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-hard-{nonce}"));
         let root = base.join("heris-soc");
         let workspace = root.join("bendis_workspace");
         let aegis = base.join("aegisrtl");
@@ -1048,7 +1049,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-ignore-{nonce}"));
         let workspace = root.join("bendis_workspace");
         fs::create_dir_all(root.join("Bender 4.yml")).unwrap();
         fs::create_dir_all(&workspace).unwrap();
