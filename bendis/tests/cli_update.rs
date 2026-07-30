@@ -259,6 +259,24 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_available_ihep_git(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "ls-remote" ]; then
+  printf 'abc123\trefs/heads/main\n'
+  exit 0
+fi
+printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_exception_exercising_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -797,6 +815,59 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap(),
             policy
         );
+    }
+
+    #[test]
+    fn update_retires_an_exception_when_the_ihep_repository_appears() {
+        let fixture = Fixture::new("ihep-repository-available");
+        let project = fixture.project();
+        write(
+            project.join("bendis_workspace/source-policy.toml"),
+            "version = 1\n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n\
+             [[exception]]\n\
+             repository = \"github.com/pulp-platform/missing_core\"\n\
+             reason = \"No corresponding IHEP repository\"\n",
+        );
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n\
+             dependencies:\n\
+               missing_core: { git: \"https://github.com/pulp-platform/missing_core.git\", version: 1.0 }\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_available_ihep_git(&fixture);
+        install_exception_exercising_bender(&fixture);
+        let git_log = fixture.base.join("git-arguments");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .arg("update")
+            .current_dir(&project)
+            .env("PATH", fixture_path(&fixture))
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .env("BENDIS_TEST_GIT_LOG", &git_log)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&git_log).unwrap(),
+            "clone\ngit@code.ihep.ac.cn:heris/heris-platform/missing_core.git\ncheckout\n"
+        );
+        let updated_policy =
+            fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap();
+        assert!(!updated_policy.contains("[[exception]]"));
+        assert!(!updated_policy.contains("missing_core"));
     }
 
     #[test]

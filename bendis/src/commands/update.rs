@@ -81,8 +81,8 @@ pub fn run(hard: bool) -> Result<()> {
              update the project repository or create the policy file"
         );
     }
-    let source_policy = SourcePolicy::load(&source_policy_path)?;
-    let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &source_policy)?;
+    let mut source_policy = SourcePolicy::load(&source_policy_path)?;
+    let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &mut source_policy)?;
 
     // Check bendis_workspace/.gitignore if enabled in config
     let mut gitignore_warning = None;
@@ -130,6 +130,10 @@ pub fn run(hard: bool) -> Result<()> {
 
     // Step 8: Verify
     verify_completion(&root_dir)?;
+    git_gate.commit_policy_transition()?;
+    for repository in git_gate.retired_exceptions() {
+        println!("Source policy: retired GitHub exception {repository}");
+    }
 
     // Display gitignore warning if there was an issue
     if let Some(warning_msg) = gitignore_warning {

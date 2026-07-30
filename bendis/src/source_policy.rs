@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
@@ -14,24 +14,24 @@ const ENFORCEMENT_FORMAT_EPOCH: u32 = 1;
 const PULP_PREFIX: &str = "github.com/pulp-platform/";
 const IHEP_PREFIX: &str = "git@code.ihep.ac.cn:heris/heris-platform/";
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePolicy {
     pub version: u32,
     #[serde(default)]
     pub rewrite: Vec<RewriteRule>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exception: Vec<SourceException>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RewriteRule {
     pub from: String,
     pub to: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceException {
     pub repository: String,
@@ -145,8 +145,10 @@ impl SourcePolicy {
             .collect()
     }
 
-    fn verify_exception_mirrors(&self, git: &Path) -> Result<()> {
-        for exception in &self.exception {
+    fn resolve_exception_mirrors(&mut self, git: &Path) -> Result<Vec<String>> {
+        let mut active = Vec::new();
+        let mut retired = Vec::new();
+        for exception in self.exception.drain(..) {
             let repository = exception
                 .repository
                 .strip_prefix(PULP_PREFIX)
@@ -158,23 +160,27 @@ impl SourcePolicy {
                 .with_context(|| {
                     format!("unable to verify IHEP mirror for {}", exception.repository)
                 })?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                if detail == "remote: Repository not found." {
-                    continue;
-                }
-                bail!(
-                    "unable to verify IHEP mirror for {}: {}",
-                    exception.repository,
-                    if detail.is_empty() {
-                        format!("Git exited with {}", output.status)
-                    } else {
-                        detail
-                    }
-                );
+            if output.status.success() {
+                retired.push(exception.repository);
+                continue;
             }
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if detail == "remote: Repository not found." {
+                active.push(exception);
+                continue;
+            }
+            bail!(
+                "unable to verify IHEP mirror for {}: {}",
+                exception.repository,
+                if detail.is_empty() {
+                    format!("Git exited with {}", output.status)
+                } else {
+                    detail
+                }
+            );
         }
-        Ok(())
+        self.exception = active;
+        Ok(retired)
     }
 }
 
@@ -182,13 +188,16 @@ pub struct GitGateEnvironment {
     gate_dir: PathBuf,
     real_git: PathBuf,
     policy_path: PathBuf,
+    project_policy_path: PathBuf,
+    effective_policy: String,
     database_dir: PathBuf,
+    retired_exceptions: Vec<String>,
 }
 
 impl GitGateEnvironment {
-    pub fn create(root: &Path, policy_path: &Path, policy: &SourcePolicy) -> Result<Self> {
+    pub fn create(root: &Path, policy_path: &Path, policy: &mut SourcePolicy) -> Result<Self> {
         let real_git = find_executable("git").context("Git is not installed or not in PATH")?;
-        policy.verify_exception_mirrors(&real_git)?;
+        let retired_exceptions = policy.resolve_exception_mirrors(&real_git)?;
         let executable = env::current_exe().context("failed to resolve the Bendis executable")?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -203,9 +212,19 @@ impl GitGateEnvironment {
         let root = root
             .canonicalize()
             .with_context(|| format!("failed to resolve project root: {}", root.display()))?;
-        let policy_path = policy_path.canonicalize().with_context(|| {
+        let project_policy_path = policy_path.canonicalize().with_context(|| {
             format!("failed to resolve source policy: {}", policy_path.display())
         })?;
+        let effective_policy = toml::to_string_pretty(policy)
+            .context("failed to serialize effective source policy")?;
+        let policy_path = if retired_exceptions.is_empty() {
+            project_policy_path.clone()
+        } else {
+            let path = gate_dir.join("source-policy.toml");
+            fs::write(&path, &effective_policy)
+                .context("failed to stage effective source policy for Git gate")?;
+            path
+        };
         let database_dir = root
             .join("bendis_workspace/.bender/policy-db")
             .join(policy.fingerprint());
@@ -214,7 +233,10 @@ impl GitGateEnvironment {
             gate_dir,
             real_git,
             policy_path,
+            project_policy_path,
+            effective_policy,
             database_dir,
+            retired_exceptions,
         })
     }
 
@@ -231,6 +253,18 @@ impl GitGateEnvironment {
             .env("BENDIS_REAL_GIT", &self.real_git)
             .env("BENDER_DB_DIR", &self.database_dir);
         Ok(())
+    }
+
+    pub fn commit_policy_transition(&self) -> Result<()> {
+        if self.retired_exceptions.is_empty() {
+            return Ok(());
+        }
+        fs::write(&self.project_policy_path, &self.effective_policy)
+            .context("failed to commit source-policy exception retirement")
+    }
+
+    pub fn retired_exceptions(&self) -> &[String] {
+        &self.retired_exceptions
     }
 }
 
