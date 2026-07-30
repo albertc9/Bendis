@@ -879,8 +879,13 @@ fn submodule_url_overrides(policy: &SourcePolicy, git: &Path) -> Result<Vec<std:
         } else {
             url.to_string()
         };
+        let canonical = policy.canonical_git_url(&logical);
         arguments.push("-c".into());
-        arguments.push(format!("{key}={}", policy.canonical_git_url(&logical)).into());
+        arguments.push(format!("{key}={canonical}").into());
+        if canonical != logical {
+            arguments.push("-c".into());
+            arguments.push(format!("url.{canonical}.insteadOf={logical}").into());
+        }
     }
     Ok(arguments)
 }

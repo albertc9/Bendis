@@ -380,6 +380,25 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
         executable
     }
 
+    fn install_absolute_submodule_recording_git(fixture: &Fixture) -> PathBuf {
+        let executable = fixture.base.join("real-bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "config" ] && [ "${2:-}" = "--file" ]; then
+  printf 'submodule.common_cells.url https://github.com/pulp-platform/common_cells.git\n'
+  exit 0
+fi
+printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+        executable
+    }
+
     fn install_fake_git_lfs(fixture: &Fixture, version: &str) {
         let executable = fixture.base.join("bin/git-lfs");
         write(
@@ -1337,6 +1356,52 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             "-c\n\
              submodule.common_cells.url=git@code.ihep.ac.cn:heris/heris-platform/common_cells.git\n\
              submodule\nstatus\n--recursive\n"
+        );
+    }
+
+    #[test]
+    fn git_gate_protects_existing_submodule_remotes_with_a_temporary_rewrite() {
+        let fixture = Fixture::new("git-gate-existing-submodule-origin");
+        install_source_policy(&fixture);
+        let checkout = fixture.project().join("checkout");
+        write(
+            checkout.join(".gitmodules"),
+            "[submodule \"common_cells\"]\n\
+             \tpath = common_cells\n\
+             \turl = https://github.com/pulp-platform/common_cells.git\n",
+        );
+        let gate = install_git_gate(&fixture);
+        let real_git = install_absolute_submodule_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        let output = Command::new(&gate)
+            .args(["submodule", "update", "--init", "--recursive"])
+            .current_dir(&checkout)
+            .env("BENDIS_GIT_GATE", "1")
+            .env(
+                "BENDIS_SOURCE_POLICY",
+                fixture
+                    .project()
+                    .join("bendis_workspace/source-policy.toml"),
+            )
+            .env("BENDIS_REAL_GIT", &real_git)
+            .env("BENDIS_TEST_GIT_LOG", &log)
+            .env("HOME", fixture.base.join("home"))
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "gate rejected submodule update: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "-c\n\
+             submodule.common_cells.url=git@code.ihep.ac.cn:heris/heris-platform/common_cells.git\n\
+             -c\n\
+             url.git@code.ihep.ac.cn:heris/heris-platform/common_cells.git.insteadOf=https://github.com/pulp-platform/common_cells.git\n\
+             submodule\nupdate\n--init\n--recursive\n"
         );
     }
 
