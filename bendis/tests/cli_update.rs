@@ -321,6 +321,28 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_blocking_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "-d" ]; then
+  : > bender-started
+  while [ ! -f release-bender ]; do
+    sleep 0.02
+  done
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
+  mkdir -p .bender
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_failing_hard_update_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -936,6 +958,59 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert_eq!(
             fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap(),
             policy
+        );
+    }
+
+    #[test]
+    fn concurrent_update_is_rejected_by_the_project_update_lock() {
+        let fixture = Fixture::new("concurrent-update");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_blocking_bender(&fixture);
+
+        let first_stdout = File::create(fixture.base.join("first.stdout")).unwrap();
+        let first_stderr = File::create(fixture.base.join("first.stderr")).unwrap();
+        let mut first = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .arg("update")
+            .current_dir(&project)
+            .env("PATH", fixture_path(&fixture))
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .stdout(Stdio::from(first_stdout))
+            .stderr(Stdio::from(first_stderr))
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        while !project.join("bender-started").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "first update did not reach Bender"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let second = fixture.run_bendis_with_timeout(&["update"], Duration::from_millis(750));
+        write(project.join("release-bender"), "\n");
+        let first_status = first.wait().unwrap();
+
+        assert!(first_status.success());
+        assert!(!second.timed_out, "second update waited instead of failing");
+        assert!(!second.status.success());
+        assert!(
+            second
+                .stderr
+                .contains("another Bendis update is already running for this project"),
+            "unexpected error: {}",
+            second.stderr
         );
     }
 

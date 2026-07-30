@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
+use fs2::FileExt;
 use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -123,6 +125,32 @@ impl Drop for TrackedConfigurationTransaction {
     }
 }
 
+struct ProjectUpdateLock {
+    _file: File,
+}
+
+impl ProjectUpdateLock {
+    fn acquire(workspace: &Path) -> Result<Self> {
+        let state_dir = workspace.join(".bendis");
+        fs::create_dir_all(&state_dir)
+            .context("Failed to create bendis_workspace/.bendis transaction directory")?;
+        let path = state_dir.join("update.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+            .with_context(|| format!("Failed to open {}", path.display()))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                bail!("another Bendis update is already running for this project")
+            }
+            Err(error) => Err(error).context("Failed to acquire the Bendis project update lock"),
+        }
+    }
+}
+
 pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
@@ -151,6 +179,7 @@ pub fn run(hard: bool) -> Result<()> {
             "error: bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
         );
     }
+    let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
     let source_policy_path = bendis_dir.join("source-policy.toml");
     if !source_policy_path.is_file() {
         bail!(
