@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use crate::source_policy::SourcePolicy;
+
 #[derive(Debug, Clone)]
 enum Source {
     Git(String),
@@ -74,27 +76,17 @@ struct DotBenderYml {
     overrides: Option<HashMap<String, HashMap<String, serde_yaml::Value>>>,
 }
 
-/// Convert GitHub URL to IHEP internal Git URL
-fn convert_url(git_url: &str) -> String {
-    if git_url.contains("github.com/pulp-platform") {
-        // Extract repository name
-        if let Some(repo_name) = git_url.split('/').next_back() {
-            return format!("git@code.ihep.ac.cn:heris/heris-platform/{}", repo_name);
-        }
-    }
-    git_url.to_string()
-}
-
 /// Extract dependencies from lock file
 fn extract_dependencies_from_lock(
     lock_data: &LockFile,
+    source_policy: &SourcePolicy,
 ) -> HashMap<String, HashMap<String, serde_yaml::Value>> {
     let mut dependencies = HashMap::new();
 
     for (pkg_name, pkg_info) in &lock_data.packages {
         match &pkg_info.source {
             Source::Git(git_url) => {
-                let converted_url = convert_url(git_url);
+                let converted_url = source_policy.canonical_git_url(git_url);
                 let mut dep_info = HashMap::new();
                 dep_info.insert("git".to_string(), serde_yaml::Value::String(converted_url));
 
@@ -374,8 +366,50 @@ fn update_bender_yml_overrides(
     result.join("\n")
 }
 
+fn canonicalize_yaml_sources(text: &str, source_policy: &SourcePolicy) -> Result<String> {
+    let mut document: serde_yaml::Value =
+        serde_yaml::from_str(text).context("Failed to parse active Bender YAML")?;
+    if canonicalize_yaml_value(&mut document, source_policy) {
+        serde_yaml::to_string(&document).context("Failed to serialize active Bender YAML")
+    } else {
+        Ok(text.to_string())
+    }
+}
+
+fn canonicalize_yaml_value(value: &mut serde_yaml::Value, source_policy: &SourcePolicy) -> bool {
+    match value {
+        serde_yaml::Value::String(text) => {
+            let canonical = source_policy.canonical_git_url(text);
+            if canonical != *text {
+                *text = canonical;
+                true
+            } else {
+                false
+            }
+        }
+        serde_yaml::Value::Sequence(values) => {
+            let mut changed = false;
+            for value in values {
+                changed |= canonicalize_yaml_value(value, source_policy);
+            }
+            changed
+        }
+        serde_yaml::Value::Mapping(mapping) => {
+            let mut changed = false;
+            for value in mapping.values_mut() {
+                changed |= canonicalize_yaml_value(value, source_policy);
+            }
+            changed
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            canonicalize_yaml_value(&mut tagged.value, source_policy)
+        }
+        _ => false,
+    }
+}
+
 /// Main conversion function
-pub fn convert(bendis_dir: &Path, root_dir: &Path) -> Result<bool> {
+pub fn convert(bendis_dir: &Path, root_dir: &Path, source_policy: &SourcePolicy) -> Result<bool> {
     // Read input files
     let lock_path = bendis_dir.join("Bender.lock");
     let yml_path = bendis_dir.join("Bender.yml");
@@ -402,7 +436,7 @@ pub fn convert(bendis_dir: &Path, root_dir: &Path) -> Result<bool> {
         serde_yaml::from_str(&bender_yml_text).unwrap_or(DotBenderYml { overrides: None });
 
     // Extract dependencies
-    let lock_deps = extract_dependencies_from_lock(&lock_data);
+    let lock_deps = extract_dependencies_from_lock(&lock_data, source_policy);
     let yml_deps = extract_dependencies_from_yml(&yml_data);
     let existing_overrides = extract_overrides_from_bender_yml(&bender_yml_data);
 
@@ -412,6 +446,7 @@ pub fn convert(bendis_dir: &Path, root_dir: &Path) -> Result<bool> {
     // Update .bender.yml
     let updated_bender_yml =
         update_bender_yml_overrides(&bender_yml_text, &existing_overrides, &missing_deps);
+    let updated_bender_yml = canonicalize_yaml_sources(&updated_bender_yml, source_policy)?;
     let mut effective_overrides = existing_overrides;
     effective_overrides.extend(missing_deps);
     let mut root_lock_data = lock_data.clone();
@@ -423,20 +458,26 @@ pub fn convert(bendis_dir: &Path, root_dir: &Path) -> Result<bool> {
             continue;
         };
         if matches!(package_info.source, Source::Git(_)) {
-            package_info.source = Source::Git(git_url.clone());
+            package_info.source = Source::Git(source_policy.canonical_git_url(git_url));
+        }
+    }
+    for package_info in root_lock_data.packages.values_mut() {
+        if let Source::Git(git_url) = &mut package_info.source {
+            *git_url = source_policy.canonical_git_url(git_url);
         }
     }
     let updated_lock = serde_yaml::to_string(&root_lock_data)
         .context("Failed to serialize converted Bender.lock")?;
+    let active_yml = canonicalize_yaml_sources(&yml_content, source_policy)?;
 
     let root_yml_path = root_dir.join("Bender.yml");
     let output_path = root_dir.join(".bender.yml");
     let root_lock_path = root_dir.join("Bender.lock");
-    let changed = fs::read_to_string(&root_yml_path).ok().as_deref() != Some(&yml_content)
+    let changed = fs::read_to_string(&root_yml_path).ok().as_deref() != Some(&active_yml)
         || fs::read_to_string(&output_path).ok().as_deref() != Some(&updated_bender_yml)
         || fs::read_to_string(&root_lock_path).ok().as_deref() != Some(&updated_lock);
 
-    fs::write(&root_yml_path, &yml_content).context("Failed to copy Bender.yml to root")?;
+    fs::write(&root_yml_path, &active_yml).context("Failed to copy Bender.yml to root")?;
 
     // Write to root
     fs::write(&output_path, updated_bender_yml).context("Failed to write .bender.yml to root")?;
@@ -477,11 +518,25 @@ fn normalize_lock_paths(lock: &mut LockFile, bendis_dir: &Path, root_dir: &Path)
 #[cfg(test)]
 mod tests {
     use super::{convert, generate_overrides_lines};
+    use crate::source_policy::SourcePolicy;
     use serde_yaml::Value;
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn source_policy(base: &PathBuf) -> SourcePolicy {
+        let path = base.join("source-policy.toml");
+        fs::write(
+            &path,
+            "version = 1\n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n",
+        )
+        .unwrap();
+        SourcePolicy::load(&path).unwrap()
+    }
 
     #[test]
     fn convert_reports_when_hard_config_is_replaced() {
@@ -506,8 +561,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(convert(&workspace, &base).unwrap());
-        assert!(!convert(&workspace, &base).unwrap());
+        let policy = source_policy(&base);
+        assert!(convert(&workspace, &base, &policy).unwrap());
+        assert!(!convert(&workspace, &base, &policy).unwrap());
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -537,7 +593,8 @@ mod tests {
         )
         .unwrap();
 
-        convert(&workspace, &base).unwrap();
+        let policy = source_policy(&base);
+        convert(&workspace, &base, &policy).unwrap();
 
         let lock_text = fs::read_to_string(base.join("Bender.lock")).unwrap();
         assert!(lock_text.find("  core:").unwrap() < lock_text.find("  helper:").unwrap());
@@ -591,7 +648,8 @@ mod tests {
         )
         .unwrap();
 
-        convert(&workspace, &base).unwrap();
+        let policy = source_policy(&base);
+        convert(&workspace, &base, &policy).unwrap();
 
         let lock: Value =
             serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();
@@ -629,7 +687,8 @@ mod tests {
         )
         .unwrap();
 
-        convert(&workspace, &base).unwrap();
+        let policy = source_policy(&base);
+        convert(&workspace, &base, &policy).unwrap();
 
         let lock: Value =
             serde_yaml::from_str(&fs::read_to_string(base.join("Bender.lock")).unwrap()).unwrap();

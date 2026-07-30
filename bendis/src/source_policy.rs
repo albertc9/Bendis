@@ -99,6 +99,10 @@ impl SourcePolicy {
         let Some(argument) = argument.to_str() else {
             return argument.to_os_string();
         };
+        self.canonical_git_url(argument).into()
+    }
+
+    pub(crate) fn canonical_git_url(&self, argument: &str) -> String {
         let Some(repository) = pulp_repository_name(argument) else {
             return argument.into();
         };
@@ -110,7 +114,7 @@ impl SourcePolicy {
         {
             return argument.into();
         }
-        format!("{}{repository}.git", self.rewrite[0].to).into()
+        format!("{}{repository}.git", self.rewrite[0].to)
     }
 
     fn fingerprint(&self) -> String {

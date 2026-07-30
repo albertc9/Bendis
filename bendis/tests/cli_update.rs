@@ -786,6 +786,67 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn successful_update_canonicalizes_only_the_active_dependency_artifacts() {
+        let fixture = Fixture::new("canonical-active-artifacts");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        let workspace_manifest = "package:\n  name: root\n\
+                                  dependencies:\n\
+                                    common_cells: { git: \"https://github.com/pulp-platform/common_cells.git\", version: 1.0 }\n\
+                                  remotes:\n\
+                                    pulp: \"https://github.com/pulp-platform/{package}.git\"\n\
+                                  vendor_package:\n\
+                                    upstream: \"https://github.com/pulp-platform/common_cells.git\"\n";
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            workspace_manifest,
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_path_recording_git(&fixture);
+        install_policy_exercising_bender(&fixture);
+        let git_log = fixture.base.join("git-arguments");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .arg("update")
+            .current_dir(&project)
+            .env("PATH", fixture_path(&fixture))
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .env("BENDIS_TEST_GIT_LOG", git_log)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for name in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+            let active = fs::read_to_string(project.join(name)).unwrap();
+            assert!(
+                !active.contains("github.com/pulp-platform"),
+                "{name} retained a governed GitHub source:\n{active}"
+            );
+            assert!(
+                active.contains("git@code.ihep.ac.cn:heris/heris-platform/"),
+                "{name} did not persist an IHEP SSH source:\n{active}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/Bender.yml")).unwrap(),
+            workspace_manifest
+        );
+        assert!(
+            fs::read_to_string(project.join("bendis_workspace/Bender.lock"))
+                .unwrap()
+                .contains("https://github.com/pulp-platform/common_cells.git")
+        );
+    }
+
+    #[test]
     fn update_does_not_use_an_exception_when_ihep_is_unavailable() {
         let fixture = Fixture::new("ihep-unavailable");
         let project = fixture.project();
