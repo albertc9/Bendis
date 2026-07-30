@@ -324,6 +324,10 @@ impl GitGateEnvironment {
     pub fn retired_exceptions(&self) -> &[String] {
         &self.retired_exceptions
     }
+
+    pub fn database_dir(&self) -> &Path {
+        &self.database_dir
+    }
 }
 
 impl Drop for GitGateEnvironment {

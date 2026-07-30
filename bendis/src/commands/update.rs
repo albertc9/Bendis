@@ -342,6 +342,7 @@ struct CandidateState {
 
 #[derive(Deserialize)]
 struct EffectiveBenderConfig {
+    db_dir: Option<PathBuf>,
     git: String,
 }
 
@@ -595,6 +596,15 @@ fn verify_bender_configuration(
         bail!(
             "Bender Git command must be the interceptable basename `git`; found {}",
             config.git
+        );
+    }
+    if config.db_dir.as_deref() != Some(git_gate.database_dir()) {
+        bail!(
+            "Bender db_dir must use the isolated source-policy database; found {}",
+            config
+                .db_dir
+                .as_deref()
+                .map_or_else(|| "<unset>".into(), |path| path.display().to_string())
         );
     }
     Ok(())

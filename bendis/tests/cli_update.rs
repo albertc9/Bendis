@@ -186,6 +186,26 @@ exit 0
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_custom_db_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then
+  printf '{"db_dir":"/tmp/shared-bender-db","git":"git"}\n'
+  exit 0
+fi
+: > "${BENDIS_PROJECT_ROOT:-.}/bender-invoked"
+exit 0
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_git_gate(fixture: &Fixture) -> PathBuf {
         let gate = fixture.base.join("gate/git");
         fs::create_dir_all(gate.parent().unwrap()).unwrap();
@@ -798,6 +818,38 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert!(
             !project.join("bender-invoked").exists(),
             "Bender dependency resolution started with a custom Git command"
+        );
+    }
+
+    #[test]
+    fn update_rejects_a_bender_db_dir_that_bypasses_policy_isolation() {
+        let fixture = Fixture::new("custom-bender-db-dir");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_custom_db_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(
+                "Bender db_dir must use the isolated source-policy database; \
+                 found /tmp/shared-bender-db"
+            ),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            !project.join("bender-invoked").exists(),
+            "Bender dependency resolution started with a shared database"
         );
     }
 
