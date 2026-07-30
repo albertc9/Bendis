@@ -409,7 +409,7 @@ fn collect_files_metadata(
 }
 
 /// Helper function to recursively copy a directory
-fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
     // Create destination directory
     fs::create_dir_all(dest)
         .with_context(|| format!("Failed to create directory {}", dest.display()))?;

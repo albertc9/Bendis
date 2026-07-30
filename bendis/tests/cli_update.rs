@@ -153,7 +153,7 @@ fi
             &executable,
             r#"#!/bin/sh
 set -eu
-: > bender-invoked
+: > "${BENDIS_PROJECT_ROOT:-.}/bender-invoked"
 exit 0
 "#,
         );
@@ -205,7 +205,7 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "-d" ]; then
-  printf '%s\n' "${BENDER_DB_DIR:-missing}" > bender-db-dir
+  printf '%s\n' "${BENDER_DB_DIR:-missing}" > "${BENDIS_PROJECT_ROOT:-.}/bender-db-dir"
   git clone https://github.com/pulp-platform/common_cells.git checkout
   cat > ./bendis_workspace/Bender.lock <<'EOF'
 packages:
@@ -328,8 +328,8 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "-d" ]; then
-  : > bender-started
-  while [ ! -f release-bender ]; do
+  : > "${BENDIS_PROJECT_ROOT:-.}/bender-started"
+  while [ ! -f "${BENDIS_PROJECT_ROOT:-.}/release-bender" ]; do
     sleep 0.02
   done
   printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
@@ -350,9 +350,9 @@ fi
             r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "-d" ]; then
-  printf '%s\n' "$$" > bender-pid
+  printf '%s\n' "$$" > "${BENDIS_PROJECT_ROOT:-.}/bender-pid"
   printf 'packages:\n  interrupted: {}\n' > ./bendis_workspace/Bender.lock
-  : > bender-started
+  : > "${BENDIS_PROJECT_ROOT:-.}/bender-started"
   while :; do
     sleep 0.05
   done
@@ -1125,6 +1125,80 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert!(!project
             .join("bendis_workspace/.bendis/transaction.json")
             .exists());
+    }
+
+    #[test]
+    fn update_does_not_overwrite_a_tracked_input_changed_during_resolution() {
+        let fixture = Fixture::new("tracked-input-change");
+        let project = fixture.project();
+        let root_bender = "package:\n  name: active-root\n";
+        let user_edit = "package:\n  name: edited-by-user\n";
+        let root_overrides = "overrides:\n  active: { path: \"hw/active\" }\n";
+        let root_lock = "packages:\n  active: {}\n";
+        let workspace_lock = "packages:\n  previous: {}\n";
+        install_source_policy(&fixture);
+        write(project.join("Bender.yml"), root_bender);
+        write(project.join(".bender.yml"), root_overrides);
+        write(project.join("Bender.lock"), root_lock);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: candidate-root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(project.join("bendis_workspace/Bender.lock"), workspace_lock);
+        install_blocking_bender(&fixture);
+
+        let stdout = File::create(fixture.base.join("changed-input.stdout")).unwrap();
+        let stderr_path = fixture.base.join("changed-input.stderr");
+        let stderr = File::create(&stderr_path).unwrap();
+        let mut update = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .arg("update")
+            .current_dir(&project)
+            .env("PATH", fixture_path(&fixture))
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !project.join("bender-started").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "update did not reach blocking Bender"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        write(project.join("Bender.yml"), user_edit);
+        write(project.join("release-bender"), "\n");
+        let status = update.wait().unwrap();
+        let stderr = fs::read_to_string(stderr_path).unwrap();
+
+        assert!(!status.success());
+        assert!(
+            stderr.contains("tracked dependency input changed during update: Bender.yml"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.yml")).unwrap(),
+            user_edit
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".bender.yml")).unwrap(),
+            root_overrides
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.lock")).unwrap(),
+            root_lock
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/Bender.lock")).unwrap(),
+            workspace_lock
+        );
     }
 
     #[test]

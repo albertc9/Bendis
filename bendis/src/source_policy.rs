@@ -191,6 +191,7 @@ pub struct GitGateEnvironment {
     project_policy_path: PathBuf,
     effective_policy: String,
     database_dir: PathBuf,
+    project_root: PathBuf,
     retired_exceptions: Vec<String>,
 }
 
@@ -235,6 +236,7 @@ impl GitGateEnvironment {
             project_policy_path,
             effective_policy,
             database_dir,
+            project_root: root,
             retired_exceptions,
         })
     }
@@ -250,6 +252,7 @@ impl GitGateEnvironment {
             .env("BENDIS_GIT_GATE", "1")
             .env("BENDIS_SOURCE_POLICY", &self.policy_path)
             .env("BENDIS_REAL_GIT", &self.real_git)
+            .env("BENDIS_PROJECT_ROOT", &self.project_root)
             .env("BENDER_DB_DIR", &self.database_dir);
         Ok(())
     }

@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
@@ -20,6 +21,8 @@ const TRACKED_TRANSACTION_PATHS: &[&str] = &[
     "Bender.lock",
     ".gitignore",
     "bendis_workspace/Bender.lock",
+    "bendis_workspace/Bender.yml",
+    "bendis_workspace/.bender.yml",
     "bendis_workspace/source-policy.toml",
     "bendis_workspace/.gitignore",
 ];
@@ -143,6 +146,29 @@ impl TrackedConfigurationSnapshot {
             .collect::<Result<Vec<_>>>()?;
         Ok(TransactionJournal { files })
     }
+
+    fn changed_path(&self) -> Result<Option<String>> {
+        for file in &self.files {
+            let current = if file.path.exists() {
+                Some(
+                    fs::read(&file.path)
+                        .with_context(|| format!("Failed to compare {}", file.path.display()))?,
+                )
+            } else {
+                None
+            };
+            if current != file.contents {
+                let relative = file
+                    .path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&file.path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Ok(Some(relative));
+            }
+        }
+        Ok(None)
+    }
 }
 
 struct TrackedConfigurationTransaction {
@@ -251,6 +277,23 @@ impl TrackedConfigurationTransaction {
         Ok(())
     }
 
+    fn ensure_unchanged(&self) -> Result<()> {
+        if let Some(path) = self.snapshot.changed_path()? {
+            bail!("tracked dependency input changed during update: {path}");
+        }
+        Ok(())
+    }
+
+    fn cancel_without_restore(&mut self) -> Result<()> {
+        fs::remove_file(&self.journal_path).context("Failed to cancel transaction journal")?;
+        self.committed = true;
+        if self.backup_dir.exists() {
+            fs::remove_dir_all(&self.backup_dir)
+                .context("Failed to remove cancelled transaction backups")?;
+        }
+        Ok(())
+    }
+
     fn clear_journal(&self) {
         let _ = fs::remove_file(&self.journal_path);
         let _ = fs::remove_dir_all(&self.backup_dir);
@@ -289,6 +332,58 @@ impl ProjectUpdateLock {
             }
             Err(error) => Err(error).context("Failed to acquire the Bendis project update lock"),
         }
+    }
+}
+
+struct CandidateState {
+    root: PathBuf,
+    workspace: PathBuf,
+}
+
+impl CandidateState {
+    fn create(root: &Path, workspace: &Path) -> Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos();
+        let candidate_root = workspace
+            .join(".bendis")
+            .join(format!("candidate-{}-{nonce}", std::process::id()));
+        let candidate_workspace = candidate_root.join("bendis_workspace");
+        fs::create_dir_all(&candidate_workspace)
+            .context("Failed to create candidate dependency workspace")?;
+
+        for name in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+            let source = workspace.join(name);
+            if source.is_file() {
+                fs::copy(&source, candidate_workspace.join(name))
+                    .with_context(|| format!("Failed to stage bendis_workspace/{name}"))?;
+            }
+        }
+        fs::copy(
+            candidate_workspace.join(".bender.yml"),
+            candidate_root.join(".bender.yml"),
+        )
+        .context("Failed to stage candidate root .bender.yml")?;
+
+        for directory in config::extract_path_dependencies()? {
+            let source = root.join(&directory);
+            if source.is_dir() {
+                config::copy_dir_recursive(&source, &candidate_workspace.join(&directory))
+                    .with_context(|| format!("Failed to stage local dependency {directory}"))?;
+            }
+        }
+
+        Ok(Self {
+            root: candidate_root,
+            workspace: candidate_workspace,
+        })
+    }
+}
+
+impl Drop for CandidateState {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -335,54 +430,68 @@ pub fn run(hard: bool) -> Result<()> {
     let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &mut source_policy)?;
     let mut transaction = TrackedConfigurationTransaction::begin(&root_dir, &bendis_dir)?;
 
-    // Check bendis_workspace/.gitignore if enabled in config
-    let mut gitignore_warning = None;
-    if cfg.gitignore_check == 1 {
-        if let Err(e) = config::check_bendis_gitignore() {
-            gitignore_warning = Some(e.to_string());
-        }
-    }
-
-    // Step 1: Copy hw/ and target/ directories from root to bendis_workspace/
+    // Step 1: Synchronize ignored local dependencies and create a disposable candidate.
     println!("  Syncing hw/ and target/ directories to bendis_workspace/...");
     config::copy_root_dirs_to_bendis_workspace()?;
+    let candidate = CandidateState::create(&root_dir, &bendis_dir)?;
 
-    // Restore the authoritative workspace override before Bender searches parent configs.
-    restore_root_override_for_workspace_update(&bendis_dir, &root_dir)?;
-
-    // Step 2: Run bender update in bendis_workspace directory
+    // Step 2: Resolve and convert entirely inside the candidate root.
     println!("  Preparing cache files (it may take long)...");
-    run_bender_update_in_bendis(&bendis_dir, cfg.silent_mode == 1, &git_gate)?;
-
-    // Step 3: Run format converter
+    run_bender_update_in_bendis(
+        &candidate.root,
+        &candidate.workspace,
+        cfg.silent_mode == 1,
+        &git_gate,
+    )?;
     println!("  Converting URLs...");
-    let configs_changed = format::convert(&bendis_dir, &root_dir)?;
+    let configs_changed = format::convert(&candidate.workspace, &candidate.root)?;
 
-    // Step 4: Ensure bendis_workspace/.gitignore has required entries (hw/, target/)
-    println!("  Updating bendis_workspace/.gitignore...");
-    config::ensure_bendis_workspace_gitignore_entries()?;
-
-    // Step 5: Ensure root .gitignore does not contain hw/, target/
-    println!("  Updating root .gitignore...");
-    config::ensure_root_gitignore_excludes_hw_target()?;
-
-    // Step 6: Materialize the converted exact lock without resolving versions again.
+    // Step 3: Materialize and verify the candidate before touching active files.
     println!("  Checking for changes...");
     if configs_changed {
         println!("  Detected changes, checking out dependencies...");
     } else {
         println!("  No changes detected, checking local dependency cache...");
     }
-    run_bender_checkout_in_root_with_gate(&root_dir, Path::new("bender"), Some(&git_gate))?;
+    run_bender_checkout_in_root_with_gate(&candidate.root, Path::new("bender"), Some(&git_gate))?;
+    verify_completion(&candidate.root)?;
 
-    // Step 7: Clean up based on storage_saving_mode
+    // Step 4: Refuse to overwrite tracked inputs changed during resolution.
+    if let Err(error) = transaction.ensure_unchanged() {
+        transaction.cancel_without_restore()?;
+        return Err(error);
+    }
+
+    // Step 5: Activate the complete candidate under the recovery journal.
+    for name in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+        fs::copy(candidate.root.join(name), root_dir.join(name))
+            .with_context(|| format!("Failed to activate {name}"))?;
+    }
+    fs::copy(
+        candidate.workspace.join("Bender.lock"),
+        bendis_dir.join("Bender.lock"),
+    )
+    .context("Failed to activate bendis_workspace/Bender.lock")?;
+    git_gate.commit_policy_transition()?;
+
+    let mut gitignore_warning = None;
+    if cfg.gitignore_check == 1 {
+        if let Err(e) = config::check_bendis_gitignore() {
+            gitignore_warning = Some(e.to_string());
+        }
+    }
+    println!("  Updating bendis_workspace/.gitignore...");
+    config::ensure_bendis_workspace_gitignore_entries()?;
+    println!("  Updating root .gitignore...");
+    config::ensure_root_gitignore_excludes_hw_target()?;
+
+    // The candidate proved remote materialization; activate the root checkout locally.
+    run_bender_checkout_in_root_with_gate(&root_dir, Path::new("bender"), Some(&git_gate))?;
     println!("  Cleaning up cache...");
     cleanup_bendis_workspace_bender_dir(&bendis_dir, cfg.storage_saving_mode == 1)?;
-
-    // Step 8: Verify
     verify_completion(&root_dir)?;
-    git_gate.commit_policy_transition()?;
     transaction.commit()?;
+    drop(candidate);
     for repository in git_gate.retired_exceptions() {
         println!("Source policy: retired GitHub exception {repository}");
     }
@@ -451,6 +560,7 @@ fn hardening_completion_messages(result: &hardening::HardeningResult) -> Vec<Str
     }
 }
 
+#[cfg(test)]
 fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path) -> Result<()> {
     let source = bendis_dir.join(".bender.yml");
     if !source.is_file() {
@@ -462,12 +572,14 @@ fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path
 }
 
 fn run_bender_update_in_bendis(
+    candidate_root: &Path,
     bendis_dir: &Path,
     silent: bool,
     git_gate: &GitGateEnvironment,
 ) -> Result<()> {
     let mut cmd = Command::new("bender");
-    cmd.args(["-d", "./bendis_workspace", "update"]);
+    cmd.args(["-d", "./bendis_workspace", "update"])
+        .current_dir(candidate_root);
     git_gate.apply(&mut cmd)?;
 
     // Always capture output for error logging
