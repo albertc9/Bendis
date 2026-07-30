@@ -144,6 +144,38 @@ impl SourcePolicy {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
+
+    fn verify_exception_mirrors(&self, git: &Path) -> Result<()> {
+        for exception in &self.exception {
+            let repository = exception
+                .repository
+                .strip_prefix(PULP_PREFIX)
+                .expect("validated Pulp exception");
+            let ihep_url = format!("{IHEP_PREFIX}{repository}.git");
+            let output = Command::new(git)
+                .args(["ls-remote", "--heads", &ihep_url])
+                .output()
+                .with_context(|| {
+                    format!("unable to verify IHEP mirror for {}", exception.repository)
+                })?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if detail == "remote: Repository not found." {
+                    continue;
+                }
+                bail!(
+                    "unable to verify IHEP mirror for {}: {}",
+                    exception.repository,
+                    if detail.is_empty() {
+                        format!("Git exited with {}", output.status)
+                    } else {
+                        detail
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct GitGateEnvironment {
@@ -156,6 +188,7 @@ pub struct GitGateEnvironment {
 impl GitGateEnvironment {
     pub fn create(root: &Path, policy_path: &Path, policy: &SourcePolicy) -> Result<Self> {
         let real_git = find_executable("git").context("Git is not installed or not in PATH")?;
+        policy.verify_exception_mirrors(&real_git)?;
         let executable = env::current_exe().context("failed to resolve the Bendis executable")?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
