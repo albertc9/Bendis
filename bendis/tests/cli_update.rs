@@ -945,6 +945,44 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn git_gate_normalizes_direct_ihep_urls_to_ssh() {
+        let fixture = Fixture::new("git-gate-direct-ihep");
+        install_source_policy(&fixture);
+        let gate = install_git_gate(&fixture);
+        let real_git = install_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        let output = Command::new(&gate)
+            .args([
+                "clone",
+                "https://code.ihep.ac.cn/heris/heris-platform/common_cells.git",
+                "checkout",
+            ])
+            .env("BENDIS_GIT_GATE", "1")
+            .env(
+                "BENDIS_SOURCE_POLICY",
+                fixture
+                    .project()
+                    .join("bendis_workspace/source-policy.toml"),
+            )
+            .env("BENDIS_REAL_GIT", &real_git)
+            .env("BENDIS_TEST_GIT_LOG", &log)
+            .env("HOME", fixture.base.join("home"))
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "gate rejected IHEP URL: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "clone\ngit@code.ihep.ac.cn:heris/heris-platform/common_cells.git\ncheckout\n"
+        );
+    }
+
+    #[test]
     fn git_gate_preserves_explicit_exceptions_and_out_of_scope_github_sources() {
         let fixture = Fixture::new("git-gate-pass-through");
         write(

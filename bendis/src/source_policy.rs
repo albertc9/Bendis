@@ -17,6 +17,8 @@ const PULP_HTTPS_PREFIX: &str = "https://github.com/pulp-platform/";
 const PULP_SSH_PREFIX: &str = "ssh://git@github.com/pulp-platform/";
 const PULP_SCP_PREFIX: &str = "git@github.com:pulp-platform/";
 const IHEP_PREFIX: &str = "git@code.ihep.ac.cn:heris/heris-platform/";
+const IHEP_HTTPS_PREFIX: &str = "https://code.ihep.ac.cn/heris/heris-platform/";
+const IHEP_SSH_PREFIX: &str = "ssh://git@code.ihep.ac.cn/heris/heris-platform/";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +109,9 @@ impl SourcePolicy {
     }
 
     pub(crate) fn canonical_git_url(&self, argument: &str) -> String {
+        if let Some(repository) = ihep_repository_name(argument) {
+            return format!("{IHEP_PREFIX}{repository}.git");
+        }
         let Some(repository) = pulp_repository_name(argument) else {
             return argument.into();
         };
@@ -370,6 +375,18 @@ fn pulp_repository_name(url: &str) -> Option<&str> {
         .strip_prefix(PULP_HTTPS_PREFIX)
         .or_else(|| url.strip_prefix(PULP_SSH_PREFIX))
         .or_else(|| url.strip_prefix(PULP_SCP_PREFIX))?;
+    let repository = path.strip_suffix(".git").unwrap_or(path);
+    if repository.is_empty() || repository.contains('/') {
+        return None;
+    }
+    Some(repository)
+}
+
+fn ihep_repository_name(url: &str) -> Option<&str> {
+    let path = url
+        .strip_prefix(IHEP_HTTPS_PREFIX)
+        .or_else(|| url.strip_prefix(IHEP_SSH_PREFIX))
+        .or_else(|| url.strip_prefix(IHEP_PREFIX))?;
     let repository = path.strip_suffix(".git").unwrap_or(path);
     if repository.is_empty() || repository.contains('/') {
         return None;
