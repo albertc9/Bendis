@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
 
 use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
@@ -204,35 +205,21 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
         .spawn()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
 
-    // Capture stdout and stderr
+    // Drain both pipes concurrently so one full pipe cannot block the child.
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut stderr_reader = BufReader::new(stderr);
-
-    let mut log_buffer = Vec::new();
-    let mut line = String::new();
-
-    // Read stdout
-    while stdout_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        if !silent {
-            print!("{}", line);
-        }
-        log_buffer.push(line.clone());
-        line.clear();
-    }
-
-    // Read stderr
-    while stderr_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        if !silent {
-            eprint!("{}", line);
-        }
-        log_buffer.push(line.clone());
-        line.clear();
-    }
+    let stdout_thread = thread::spawn(move || read_bender_lines(stdout, silent, false));
+    let stderr_thread = thread::spawn(move || read_bender_lines(stderr, silent, true));
 
     let status = child.wait().context("Failed to wait for bender process")?;
+    let mut log_buffer = stdout_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout reader thread panicked"))??;
+    log_buffer.extend(
+        stderr_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("stderr reader thread panicked"))??,
+    );
 
     if !status.success() {
         // Always display full log on error, regardless of silent mode
@@ -272,6 +259,26 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn read_bender_lines<R: Read>(reader: R, silent: bool, stderr: bool) -> io::Result<Vec<String>> {
+    let mut reader = BufReader::new(reader);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    loop {
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if !silent {
+            if stderr {
+                eprint!("{line}");
+            } else {
+                print!("{line}");
+            }
+        }
+        lines.push(std::mem::take(&mut line));
+    }
+    Ok(lines)
 }
 
 fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {

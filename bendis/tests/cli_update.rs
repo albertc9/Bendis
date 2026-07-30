@@ -1,10 +1,18 @@
 #[cfg(unix)]
 mod unix {
     use std::fs;
+    use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::process::{Command, ExitStatus, Output, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct TimedOutput {
+        status: ExitStatus,
+        stderr: String,
+        timed_out: bool,
+    }
 
     struct Fixture {
         base: PathBuf,
@@ -44,6 +52,51 @@ mod unix {
                 .env("XDG_CONFIG_HOME", self.base.join("config"))
                 .output()
                 .unwrap()
+        }
+
+        fn run_bendis_with_timeout(
+            &self,
+            arguments: &[&str],
+            timeout: Duration,
+        ) -> TimedOutput {
+            let bin_dir = self.base.join("bin");
+            let mut paths = vec![bin_dir];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            let path = std::env::join_paths(paths).unwrap();
+            let stdout_path = self.base.join("bendis.stdout");
+            let stderr_path = self.base.join("bendis.stderr");
+            let stdout = File::create(&stdout_path).unwrap();
+            let stderr = File::create(&stderr_path).unwrap();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_bendis"))
+                .args(arguments)
+                .current_dir(self.project())
+                .env("PATH", path)
+                .env("HOME", self.base.join("home"))
+                .env("XDG_CONFIG_HOME", self.base.join("config"))
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .unwrap();
+
+            let started = Instant::now();
+            let (status, timed_out) = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break (status, false);
+                }
+                if started.elapsed() >= timeout {
+                    child.kill().unwrap();
+                    break (child.wait().unwrap(), true);
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+
+            TimedOutput {
+                status,
+                stderr: fs::read_to_string(stderr_path).unwrap(),
+                timed_out,
+            }
         }
     }
 
@@ -97,6 +150,34 @@ elif [ "${1:-}" = "--local" ] && [ "${2:-}" = "update" ]; then
   printf 'packages:\n  partial: {}\n' > Bender.lock
   exit 23
 fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn install_stderr_saturating_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+(
+  i=0
+  while [ "$i" -lt 4096 ]; do
+    printf 'bender stdout line that fills its pipe while stderr is also active\n'
+    i=$((i + 1))
+  done
+) &
+stdout_pid=$!
+i=0
+while [ "$i" -lt 4096 ]; do
+  printf 'bender diagnostic line that fills the stderr pipe before stdout closes\n' >&2
+  i=$((i + 1))
+done
+wait "$stdout_pid"
+exit 17
 "#,
         );
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
@@ -189,6 +270,33 @@ fi
         assert_eq!(
             fs::read_to_string(project.join("Bender.lock")).unwrap(),
             normal_lock
+        );
+    }
+
+    #[test]
+    fn update_does_not_deadlock_when_bender_fills_stderr() {
+        let fixture = Fixture::new("full-stderr");
+        let project = fixture.project();
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_stderr_saturating_bender(&fixture);
+
+        let output = fixture.run_bendis_with_timeout(&["update"], Duration::from_secs(5));
+
+        assert!(!output.timed_out, "bendis update deadlocked");
+        assert!(!output.status.success());
+        assert!(output.stderr.contains("bender stdout line"));
+        assert!(output.stderr.contains("bender diagnostic line"));
+        assert!(
+            output
+                .stderr
+                .contains("error: bender update in bendis_workspace/ failed")
         );
     }
 }
