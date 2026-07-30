@@ -522,10 +522,10 @@ mod tests {
     use serde_yaml::Value;
     use std::collections::HashMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn source_policy(base: &PathBuf) -> SourcePolicy {
+    fn source_policy(base: &Path) -> SourcePolicy {
         let path = base.join("source-policy.toml");
         fs::write(
             &path,

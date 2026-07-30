@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.0 - 07-29-2026
+### Added
+- Add a tracked source policy that maps the Pulp GitHub namespace to IHEP SSH mirrors.
+- Enforce the policy recursively through Bender Git operations, plugins, submodules, Git LFS, and hardening.
+- Add isolated policy databases, disposable resolution candidates, interruption recovery, and concise source summaries.
+
+### Changed
+- Require unmodified Bender 0.32.1 or newer for dependency updates.
+- Require Git LFS 3.5.1 or newer only when selected dependencies use LFS, and force IHEP LFS transfers over SSH.
+- Make `bendis update` the supported update path for policy-managed projects.
+
+### Fixed
+- Reject conflicting Git URL rewrites and Bender settings that could bypass source enforcement.
+- Serialize updates per project and preserve tracked dependency inputs across failures and interruptions.
+
 ## 0.5.13 - 07-29-2026
 ### Fixed
 - Reject project-local path dependencies that escape the project or overlap `bendis_workspace/`.

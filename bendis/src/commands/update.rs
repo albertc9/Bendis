@@ -323,6 +323,7 @@ impl ProjectUpdateLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)
             .with_context(|| format!("Failed to open {}", path.display()))?;
         match file.try_lock_exclusive() {

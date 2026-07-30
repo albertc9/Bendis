@@ -742,6 +742,17 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn release_reports_version_0_6_0() {
+        let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .arg("--version")
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.0\n");
+    }
+
+    #[test]
     fn update_rejects_a_project_without_a_source_policy_before_starting_bender() {
         let fixture = Fixture::new("missing-source-policy");
         let project = fixture.project();
