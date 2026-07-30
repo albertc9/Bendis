@@ -73,6 +73,12 @@ pub fn run(hard: bool) -> Result<()> {
             "error: bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
         );
     }
+    if !bendis_dir.join("source-policy.toml").is_file() {
+        bail!(
+            "source policy not found: bendis_workspace/source-policy.toml\n\
+             update the project repository or create the policy file"
+        );
+    }
 
     // Check bendis_workspace/.gitignore if enabled in config
     let mut gitignore_warning = None;

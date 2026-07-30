@@ -108,6 +108,18 @@ mod unix {
         fs::write(path, content).unwrap();
     }
 
+    fn install_source_policy(fixture: &Fixture) {
+        write(
+            fixture
+                .project()
+                .join("bendis_workspace/source-policy.toml"),
+            "version = 1\n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n",
+        );
+    }
+
     fn install_fake_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -119,6 +131,21 @@ if [ "${1:-}" = "-d" ]; then
 elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
   mkdir -p .bender
 fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn install_recording_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+: > bender-invoked
+exit 0
 "#,
         );
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
@@ -206,6 +233,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         ] {
             let fixture = Fixture::new("unsafe-path");
             let project = fixture.project();
+            install_source_policy(&fixture);
             write(
                 project.join("bendis_workspace/Bender.yml"),
                 &format!(
@@ -238,9 +266,41 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn update_rejects_a_project_without_a_source_policy_before_starting_bender() {
+        let fixture = Fixture::new("missing-source-policy");
+        let project = fixture.project();
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_recording_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(
+                "source policy not found: bendis_workspace/source-policy.toml\n\
+                 update the project repository or create the policy file"
+            ),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            !project.join("bender-invoked").exists(),
+            "Bender was started before source-policy validation"
+        );
+    }
+
+    #[test]
     fn hard_update_restores_normal_configuration_when_activation_fails() {
         let fixture = Fixture::new("hard-rollback");
         let project = fixture.project();
+        install_source_policy(&fixture);
         let normal_bender = "package:\n  name: root\nsources:\n  - hw/core.sv\n";
         let normal_overrides = "overrides: {}\n";
         let normal_lock = "packages: {}\n";
@@ -283,6 +343,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     fn update_does_not_deadlock_when_bender_fills_stderr() {
         let fixture = Fixture::new("full-stderr");
         let project = fixture.project();
+        install_source_policy(&fixture);
         write(
             project.join("bendis_workspace/Bender.yml"),
             "package:\n  name: root\n",
@@ -308,6 +369,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     fn hard_update_rejects_changes_to_non_candidate_inputs() {
         let fixture = Fixture::new("non-candidate-change");
         let project = fixture.project();
+        install_source_policy(&fixture);
         let normal_bender = "package:\n  name: root\nsources:\n  - hw/core.sv\n";
         write(project.join("bendis_workspace/Bender.yml"), normal_bender);
         write(
