@@ -72,10 +72,10 @@ impl BendisConfig {
         let config_path = get_config_path()?;
 
         if config_path.exists() {
-            let content = fs::read_to_string(&config_path)
-                .context("Failed to read bendis config.toml")?;
-            let config: BendisConfig = toml::from_str(&content)
-                .context("Failed to parse bendis config.toml")?;
+            let content =
+                fs::read_to_string(&config_path).context("Failed to read bendis config.toml")?;
+            let config: BendisConfig =
+                toml::from_str(&content).context("Failed to parse bendis config.toml")?;
             Ok(config)
         } else {
             // Create default config file
@@ -91,13 +91,12 @@ impl BendisConfig {
 
         // Ensure config directory exists
         if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
-                .context("Failed to create config directory")?;
+            fs::create_dir_all(parent).context("Failed to create config directory")?;
         }
 
         // Add comments to the generated TOML
         let content_with_comments = format!(
-"# Bendis Global Configuration File
+            "# Bendis Global Configuration File
 #
 # This file controls the behavior of bendis (Bender Integration System)
 # Location: {}
@@ -139,8 +138,7 @@ version = \"{}\"
 /// Returns: ~/.config/bendis/config.toml on Linux/macOS
 ///          %APPDATA%\bendis\config.toml on Windows
 pub fn get_config_path() -> Result<PathBuf> {
-    let config_dir = dirs::config_dir()
-        .context("Failed to get config directory")?;
+    let config_dir = dirs::config_dir().context("Failed to get config directory")?;
     Ok(config_dir.join("bendis").join(CONFIG_FILE_NAME))
 }
 
@@ -155,9 +153,7 @@ pub fn get_root_dir() -> PathBuf {
 }
 
 /// Required entries for bendis_workspace/.gitignore
-const REQUIRED_GITIGNORE_ENTRIES: &[&str] = &[
-    ".bender/",
-];
+const REQUIRED_GITIGNORE_ENTRIES: &[&str] = &[".bender/"];
 
 /// Default .gitignore content with header comment
 const DEFAULT_GITIGNORE_CONTENT: &str = "# Auto-managed by bendis
@@ -226,8 +222,7 @@ pub fn ensure_bendis_workspace_gitignore_entries() -> Result<()> {
 
     // Read existing content or create empty if doesn't exist
     let existing_content = if gitignore_path.exists() {
-        fs::read_to_string(&gitignore_path)
-            .context("Failed to read bendis_workspace/.gitignore")?
+        fs::read_to_string(&gitignore_path).context("Failed to read bendis_workspace/.gitignore")?
     } else {
         String::new()
     };
@@ -235,7 +230,11 @@ pub fn ensure_bendis_workspace_gitignore_entries() -> Result<()> {
     // Check which entries are missing
     let missing_entries: Vec<&str> = entries_to_add
         .iter()
-        .filter(|entry| !existing_content.lines().any(|line| line.trim() == entry.as_str()))
+        .filter(|entry| {
+            !existing_content
+                .lines()
+                .any(|line| line.trim() == entry.as_str())
+        })
         .map(|s| s.as_str())
         .collect();
 
@@ -276,10 +275,11 @@ pub fn ensure_root_gitignore_excludes_hw_target() -> Result<()> {
 
     // Get directories from YAML files
     let dirs_to_exclude = extract_path_dependencies()?;
-    let entries_to_remove: Vec<String> = dirs_to_exclude.iter().map(|d| format!("{}/", d)).collect();
+    let entries_to_remove: Vec<String> =
+        dirs_to_exclude.iter().map(|d| format!("{}/", d)).collect();
 
-    let existing_content = fs::read_to_string(&gitignore_path)
-        .context("Failed to read root .gitignore")?;
+    let existing_content =
+        fs::read_to_string(&gitignore_path).context("Failed to read root .gitignore")?;
 
     // Filter out detected directory entries
     let new_content: String = existing_content
@@ -332,13 +332,15 @@ pub fn copy_root_dirs_to_bendis_workspace() -> Result<()> {
             if needs_copy {
                 // Remove destination if it exists
                 if dest_dir.exists() {
-                    fs::remove_dir_all(&dest_dir)
-                        .with_context(|| format!("Failed to remove existing bendis_workspace/{}/", dir_name))?;
+                    fs::remove_dir_all(&dest_dir).with_context(|| {
+                        format!("Failed to remove existing bendis_workspace/{}/", dir_name)
+                    })?;
                 }
 
                 // Copy directory recursively
-                copy_dir_recursive(&src_dir, &dest_dir)
-                    .with_context(|| format!("Failed to copy root {}/ to bendis_workspace/", dir_name))?;
+                copy_dir_recursive(&src_dir, &dest_dir).with_context(|| {
+                    format!("Failed to copy root {}/ to bendis_workspace/", dir_name)
+                })?;
             }
         }
     }
@@ -361,8 +363,8 @@ fn calculate_dir_hash(dir: &Path) -> Result<String> {
     // Hash each entry in sorted order
     for (rel_path, (size, mtime)) in entries {
         hasher.update(rel_path.as_bytes());
-        hasher.update(&size.to_le_bytes());
-        hasher.update(&mtime.to_le_bytes());
+        hasher.update(size.to_le_bytes());
+        hasher.update(mtime.to_le_bytes());
     }
 
     Ok(format!("{:x}", hasher.finalize()))
@@ -413,8 +415,8 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create directory {}", dest.display()))?;
 
     // Iterate over entries in source directory
-    for entry in fs::read_dir(src)
-        .with_context(|| format!("Failed to read directory {}", src.display()))?
+    for entry in
+        fs::read_dir(src).with_context(|| format!("Failed to read directory {}", src.display()))?
     {
         let entry = entry?;
         let path = entry.path();
@@ -426,9 +428,13 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
             copy_dir_recursive(&path, &dest_path)?;
         } else {
             // Copy file
-            fs::copy(&path, &dest_path)
-                .with_context(|| format!("Failed to copy {} to {}",
-                    path.display(), dest_path.display()))?;
+            fs::copy(&path, &dest_path).with_context(|| {
+                format!(
+                    "Failed to copy {} to {}",
+                    path.display(),
+                    dest_path.display()
+                )
+            })?;
         }
     }
 
@@ -459,13 +465,23 @@ pub fn prompt_migration() -> Result<bool> {
     println!("{}", "  Detected legacy Bendis structure".bold().yellow());
     println!("{}", "━".repeat(60).yellow());
     println!();
-    println!("Bendis {} uses a new workspace directory name:", "≥v0.3.0".cyan());
-    println!("  {} → {}", ".bendis/".red().strikethrough(), "bendis_workspace/".green().bold());
+    println!(
+        "Bendis {} uses a new workspace directory name:",
+        "≥v0.3.0".cyan()
+    );
+    println!(
+        "  {} → {}",
+        ".bendis/".red().strikethrough(),
+        "bendis_workspace/".green().bold()
+    );
     println!();
     println!("Would you like to upgrade your project structure?");
     println!();
     println!("{}", "Migration details:".bold());
-    println!("  {} Your existing .bendis/ will be renamed to bendis_workspace/", "•".cyan());
+    println!(
+        "  {} Your existing .bendis/ will be renamed to bendis_workspace/",
+        "•".cyan()
+    );
     println!("  {} All files and settings will be preserved", "•".cyan());
     println!("  {} This is a one-time migration", "•".cyan());
     println!();
@@ -499,8 +515,7 @@ pub fn migrate_legacy_to_workspace() -> Result<()> {
 
     // Step 1: Copy entire directory
     println!("  {} Copying .bendis/ to bendis_workspace/...", "→".blue());
-    copy_dir_recursive(&legacy_dir, &new_dir)
-        .context("Failed to copy legacy directory")?;
+    copy_dir_recursive(legacy_dir, &new_dir).context("Failed to copy legacy directory")?;
 
     // Step 2: Verify the copy
     println!("  {} Verifying migration...", "→".blue());
@@ -514,13 +529,18 @@ pub fn migrate_legacy_to_workspace() -> Result<()> {
 
     // Step 3: Remove old directory
     println!("  {} Removing old .bendis/...", "→".blue());
-    fs::remove_dir_all(&legacy_dir)
-        .context("Failed to remove legacy .bendis directory")?;
+    fs::remove_dir_all(legacy_dir).context("Failed to remove legacy .bendis directory")?;
 
     println!("  {} Migration completed successfully!", "✓".green());
     println!();
-    println!("{}", "Your project has been upgraded to the new structure.".green());
-    println!("You can now use {} as usual.", "bendis update".cyan().bold());
+    println!(
+        "{}",
+        "Your project has been upgraded to the new structure.".green()
+    );
+    println!(
+        "You can now use {} as usual.",
+        "bendis update".cyan().bold()
+    );
     println!();
 
     Ok(())
@@ -541,7 +561,10 @@ pub fn check_and_migrate_if_needed() -> Result<bool> {
         use colored::Colorize;
         println!();
         println!("{}", "Migration skipped.".yellow());
-        println!("Note: You can migrate later by running {} again.", "bendis init".cyan());
+        println!(
+            "Note: You can migrate later by running {} again.",
+            "bendis init".cyan()
+        );
         println!();
         Ok(true)
     }
@@ -561,8 +584,7 @@ pub fn extract_path_dependencies() -> Result<Vec<String>> {
 
     // Parse Bender.yml if it exists
     if bender_yml.exists() {
-        let content = fs::read_to_string(&bender_yml)
-            .context("Failed to read Bender.yml")?;
+        let content = fs::read_to_string(&bender_yml).context("Failed to read Bender.yml")?;
 
         if let Ok(yaml) = serde_yaml::from_str::<Value>(&content) {
             // Extract paths from dependencies section
@@ -578,8 +600,7 @@ pub fn extract_path_dependencies() -> Result<Vec<String>> {
 
     // Parse .bender.yml if it exists
     if dot_bender_yml.exists() {
-        let content = fs::read_to_string(&dot_bender_yml)
-            .context("Failed to read .bender.yml")?;
+        let content = fs::read_to_string(&dot_bender_yml).context("Failed to read .bender.yml")?;
 
         if let Ok(yaml) = serde_yaml::from_str::<Value>(&content) {
             // Extract paths from overrides section
@@ -628,9 +649,7 @@ fn extract_top_level_dir(path: &str) -> Result<String> {
         anyhow::anyhow!("path dependency must stay within the project and name a directory: {path}")
     })?;
     if top_level == "bendis_workspace" {
-        bail!(
-            "path dependency must stay within the project and outside bendis_workspace: {path}"
-        );
+        bail!("path dependency must stay within the project and outside bendis_workspace: {path}");
     }
     Ok(top_level)
 }

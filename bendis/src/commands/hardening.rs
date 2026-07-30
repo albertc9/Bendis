@@ -110,8 +110,8 @@ fn materialize_aegis_checkouts(bender: &Path, root: &Path, aegis: &Path) -> Resu
 
 fn checkout_aegis(bender: &Path, aegis: &Path) -> Result<bool> {
     let lock_path = aegis.join("Bender.lock");
-    let expected_lock = fs::read(&lock_path)
-        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let expected_lock =
+        fs::read(&lock_path).with_context(|| format!("failed to read {}", lock_path.display()))?;
     let local = Command::new(bender)
         .args(["--local", "--git-submodules", "false", "checkout"])
         .current_dir(aegis)
@@ -122,8 +122,8 @@ fn checkout_aegis(bender: &Path, aegis: &Path) -> Result<bool> {
         checkout_aegis_remote(bender, aegis)?;
         return Ok(true);
     }
-    let actual_lock = fs::read(&lock_path)
-        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let actual_lock =
+        fs::read(&lock_path).with_context(|| format!("failed to read {}", lock_path.display()))?;
     if actual_lock != expected_lock {
         bail!("bender checkout changed AegisRTL/Bender.lock");
     }
@@ -132,8 +132,8 @@ fn checkout_aegis(bender: &Path, aegis: &Path) -> Result<bool> {
 
 fn checkout_aegis_remote(bender: &Path, aegis: &Path) -> Result<()> {
     let lock_path = aegis.join("Bender.lock");
-    let expected_lock = fs::read(&lock_path)
-        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let expected_lock =
+        fs::read(&lock_path).with_context(|| format!("failed to read {}", lock_path.display()))?;
     let remote = Command::new(bender)
         .arg("checkout")
         .current_dir(aegis)
@@ -144,8 +144,8 @@ fn checkout_aegis_remote(bender: &Path, aegis: &Path) -> Result<()> {
         eprint!("{}", String::from_utf8_lossy(&remote.stderr));
         bail!("bender checkout failed in AegisRTL");
     }
-    let actual_lock = fs::read(&lock_path)
-        .with_context(|| format!("failed to read {}", lock_path.display()))?;
+    let actual_lock =
+        fs::read(&lock_path).with_context(|| format!("failed to read {}", lock_path.display()))?;
     if actual_lock != expected_lock {
         bail!("bender checkout changed AegisRTL/Bender.lock");
     }
@@ -511,8 +511,8 @@ fn seed_missing_databases(root: &Path, aegis: &Path) -> Result<()> {
     let destination = aegis.join(".bender/git/db");
     fs::create_dir_all(&destination)
         .with_context(|| format!("failed to create {}", destination.display()))?;
-    for entry in fs::read_dir(&source)
-        .with_context(|| format!("failed to read {}", source.display()))?
+    for entry in
+        fs::read_dir(&source).with_context(|| format!("failed to read {}", source.display()))?
     {
         let entry = entry?;
         if !entry.path().is_dir() {
@@ -1081,7 +1081,11 @@ mod tests {
         )
         .unwrap();
         fs::write(source.join("core.sv"), "module core; endmodule\n").unwrap();
-        fs::write(source.parent().unwrap().join(".git/source"), "root metadata\n").unwrap();
+        fs::write(
+            source.parent().unwrap().join(".git/source"),
+            "root metadata\n",
+        )
+        .unwrap();
         fs::write(
             destination.parent().unwrap().join(".git/destination"),
             "aegis metadata\n",
@@ -1094,7 +1098,11 @@ mod tests {
             fs::read_to_string(destination.join("core.sv")).unwrap(),
             "module core; endmodule\n"
         );
-        assert!(destination.parent().unwrap().join(".git/destination").is_file());
+        assert!(destination
+            .parent()
+            .unwrap()
+            .join(".git/destination")
+            .is_file());
         assert!(!destination.parent().unwrap().join(".git/source").exists());
         fs::remove_dir_all(base).unwrap();
     }
@@ -1373,7 +1381,9 @@ fi
         assert_eq!(result.status, HardeningStatus::Skipped);
         let calls = fs::read_to_string(&log).unwrap();
         assert!(calls.contains("--local --git-submodules false checkout"));
-        assert!(!calls.lines().any(|line| line.ends_with(" update") && !line.starts_with("--local")));
+        assert!(!calls
+            .lines()
+            .any(|line| line.ends_with(" update") && !line.starts_with("--local")));
         assert!(calls.contains("script template-json -t rtl -t test -t rtl_sim"));
         assert!(calls.contains("script template-json -t fpga -t xilinx"));
         assert!(calls.lines().last().unwrap().starts_with("--local update"));

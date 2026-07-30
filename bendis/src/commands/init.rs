@@ -26,12 +26,9 @@ pub fn run() -> Result<()> {
             .context("Failed to read bendis_workspace/Bender.yml")?;
         if !content.trim().is_empty() {
             bail!(
-                "{}\n{}",
+                "{}\n{} already exists with content. Please backup or delete it first.",
                 "Initialization failed!".red().bold(),
-                format!(
-                    "{} already exists with content. Please backup or delete it first.",
-                    "bendis_workspace/Bender.yml".yellow()
-                )
+                "bendis_workspace/Bender.yml".yellow()
             );
         }
     }
@@ -41,37 +38,40 @@ pub fn run() -> Result<()> {
             .context("Failed to read bendis_workspace/.bender.yml")?;
         if !content.trim().is_empty() {
             bail!(
-                "{}\n{}",
+                "{}\n{} already exists with content. Please backup or delete it first.",
                 "Initialization failed!".red().bold(),
-                format!(
-                    "{} already exists with content. Please backup or delete it first.",
-                    "bendis_workspace/.bender.yml".yellow()
-                )
+                "bendis_workspace/.bender.yml".yellow()
             );
         }
     }
 
     // Create bendis_workspace directory if it doesn't exist
     if !bendis_dir.exists() {
-        fs::create_dir(bendis_dir)
-            .context("Failed to create bendis_workspace directory")?;
+        fs::create_dir(bendis_dir).context("Failed to create bendis_workspace directory")?;
         println!("  {} Created bendis_workspace/ directory", "✓".green());
     } else {
-        println!("  {} bendis_workspace/ directory already exists", "ℹ".blue());
+        println!(
+            "  {} bendis_workspace/ directory already exists",
+            "ℹ".blue()
+        );
     }
 
     // Create blank Bender.yml if it doesn't exist or is empty
     if !bender_yml.exists() || fs::read_to_string(&bender_yml)?.trim().is_empty() {
-        fs::write(&bender_yml, "")
-            .context("Failed to create bendis_workspace/Bender.yml")?;
-        println!("  {} Created blank bendis_workspace/Bender.yml", "✓".green());
+        fs::write(&bender_yml, "").context("Failed to create bendis_workspace/Bender.yml")?;
+        println!(
+            "  {} Created blank bendis_workspace/Bender.yml",
+            "✓".green()
+        );
     }
 
     // Create blank .bender.yml if it doesn't exist or is empty
     if !dot_bender_yml.exists() || fs::read_to_string(&dot_bender_yml)?.trim().is_empty() {
-        fs::write(&dot_bender_yml, "")
-            .context("Failed to create bendis_workspace/.bender.yml")?;
-        println!("  {} Created blank bendis_workspace/.bender.yml", "✓".green());
+        fs::write(&dot_bender_yml, "").context("Failed to create bendis_workspace/.bender.yml")?;
+        println!(
+            "  {} Created blank bendis_workspace/.bender.yml",
+            "✓".green()
+        );
     }
 
     // Create .gitignore in bendis_workspace directory

@@ -24,10 +24,8 @@ mod unix {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let base = std::env::temp_dir().join(format!(
-                "bendis-cli-{label}-{}-{nonce}",
-                std::process::id()
-            ));
+            let base = std::env::temp_dir()
+                .join(format!("bendis-cli-{label}-{}-{nonce}", std::process::id()));
             fs::create_dir_all(&base).unwrap();
             Self { base }
         }
@@ -54,11 +52,7 @@ mod unix {
                 .unwrap()
         }
 
-        fn run_bendis_with_timeout(
-            &self,
-            arguments: &[&str],
-            timeout: Duration,
-        ) -> TimedOutput {
+        fn run_bendis_with_timeout(&self, arguments: &[&str], timeout: Duration) -> TimedOutput {
             let bin_dir = self.base.join("bin");
             let mut paths = vec![bin_dir];
             if let Some(existing) = std::env::var_os("PATH") {
@@ -247,14 +241,10 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     fn hard_update_restores_normal_configuration_when_activation_fails() {
         let fixture = Fixture::new("hard-rollback");
         let project = fixture.project();
-        let normal_bender =
-            "package:\n  name: root\nsources:\n  - hw/core.sv\n";
+        let normal_bender = "package:\n  name: root\nsources:\n  - hw/core.sv\n";
         let normal_overrides = "overrides: {}\n";
         let normal_lock = "packages: {}\n";
-        write(
-            project.join("bendis_workspace/Bender.yml"),
-            normal_bender,
-        );
+        write(project.join("bendis_workspace/Bender.yml"), normal_bender);
         write(
             project.join("bendis_workspace/.bender.yml"),
             normal_overrides,
@@ -309,23 +299,17 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert!(!output.status.success());
         assert!(output.stderr.contains("bender stdout line"));
         assert!(output.stderr.contains("bender diagnostic line"));
-        assert!(
-            output
-                .stderr
-                .contains("error: bender update in bendis_workspace/ failed")
-        );
+        assert!(output
+            .stderr
+            .contains("error: bender update in bendis_workspace/ failed"));
     }
 
     #[test]
     fn hard_update_rejects_changes_to_non_candidate_inputs() {
         let fixture = Fixture::new("non-candidate-change");
         let project = fixture.project();
-        let normal_bender =
-            "package:\n  name: root\nsources:\n  - hw/core.sv\n";
-        write(
-            project.join("bendis_workspace/Bender.yml"),
-            normal_bender,
-        );
+        let normal_bender = "package:\n  name: root\nsources:\n  - hw/core.sv\n";
+        write(project.join("bendis_workspace/Bender.yml"), normal_bender);
         write(
             project.join("bendis_workspace/.bender.yml"),
             "overrides: {}\n",
@@ -354,11 +338,9 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             fs::read_to_string(project.join("Bender.yml")).unwrap(),
             normal_bender
         );
-        assert!(
-            fixture
-                .base
-                .join("aegisrtl/.aegis/aegisrtl-report.json")
-                .is_file()
-        );
+        assert!(fixture
+            .base
+            .join("aegisrtl/.aegis/aegisrtl-report.json")
+            .is_file());
     }
 }

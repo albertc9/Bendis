@@ -13,7 +13,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(name = "bendis")]
 #[command(about = "A wrapper and patch tool for Bender to work better in Heris project", long_about = None)]
 #[command(version = VERSION)]
-#[command(after_help = "Hardening:\n  bendis update --hard    Prepare and activate RTL through AegisRTL\n\nOther Bender commands are passed through by Bendis.")]
+#[command(
+    after_help = "Hardening:\n  bendis update --hard    Prepare and activate RTL through AegisRTL\n\nOther Bender commands are passed through by Bendis."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,

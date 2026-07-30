@@ -140,7 +140,9 @@ pub fn run(hard: bool) -> Result<()> {
             Ok(result) => result,
             Err(error) => {
                 if let Err(restore_error) = normal_config.restore(&root_dir) {
-                    eprintln!("Hardening failed; normal dependency configuration could not be restored");
+                    eprintln!(
+                        "Hardening failed; normal dependency configuration could not be restored"
+                    );
                     return Err(error.context(format!(
                         "failed to restore normal dependency configuration: {restore_error:#}"
                     )));
@@ -195,7 +197,7 @@ fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path
 
 fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     let mut cmd = Command::new("bender");
-    cmd.args(&["-d", "./bendis_workspace", "update"]);
+    cmd.args(["-d", "./bendis_workspace", "update"]);
 
     // Always capture output for error logging
     cmd.stdout(Stdio::piped());

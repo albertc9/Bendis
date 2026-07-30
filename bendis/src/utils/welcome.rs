@@ -22,9 +22,20 @@ pub fn show_welcome_with_version(previous_version: Option<&str>) {
     println!("{}", ASCII_ART.cyan());
 
     if let Some(prev_ver) = previous_version {
-        println!("{}", format!("Welcome to Bendis v{} (updated from v{})", VERSION, prev_ver).bold().green());
+        println!(
+            "{}",
+            format!(
+                "Welcome to Bendis v{} (updated from v{})",
+                VERSION, prev_ver
+            )
+            .bold()
+            .green()
+        );
     } else {
-        println!("{}", format!("Welcome to Bendis v{}", VERSION).bold().green());
+        println!(
+            "{}",
+            format!("Welcome to Bendis v{}", VERSION).bold().green()
+        );
     }
 
     println!();
