@@ -20,6 +20,12 @@ const IHEP_PREFIX: &str = "git@code.ihep.ac.cn:heris/heris-platform/";
 const IHEP_HTTPS_PREFIX: &str = "https://code.ihep.ac.cn/heris/heris-platform/";
 const IHEP_SSH_PREFIX: &str = "ssh://git@code.ihep.ac.cn/heris/heris-platform/";
 
+pub const DEFAULT_SOURCE_POLICY: &str = "version = 1\n\
+                                         \n\
+                                         [[rewrite]]\n\
+                                         from = \"github.com/pulp-platform/\"\n\
+                                         to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePolicy {

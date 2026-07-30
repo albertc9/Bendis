@@ -719,6 +719,29 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn init_creates_the_default_source_policy() {
+        let fixture = Fixture::new("init-source-policy");
+        let project = fixture.project();
+        fs::create_dir_all(&project).unwrap();
+
+        let output = fixture.run_bendis(&["init"]);
+
+        assert!(
+            output.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap(),
+            "version = 1\n\
+             \n\
+             [[rewrite]]\n\
+             from = \"github.com/pulp-platform/\"\n\
+             to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n"
+        );
+    }
+
+    #[test]
     fn update_rejects_a_project_without_a_source_policy_before_starting_bender() {
         let fixture = Fixture::new("missing-source-policy");
         let project = fixture.project();

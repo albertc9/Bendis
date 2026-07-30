@@ -3,6 +3,7 @@ use colored::Colorize;
 use std::fs;
 use std::path::Path;
 
+use crate::source_policy::DEFAULT_SOURCE_POLICY;
 use crate::utils::config;
 
 pub fn run() -> Result<()> {
@@ -19,6 +20,7 @@ pub fn run() -> Result<()> {
     let bendis_dir = Path::new("bendis_workspace");
     let bender_yml = bendis_dir.join("Bender.yml");
     let dot_bender_yml = bendis_dir.join(".bender.yml");
+    let source_policy = bendis_dir.join("source-policy.toml");
 
     // Check if bendis_workspace/Bender.yml or bendis_workspace/.bender.yml exist and have content
     if bender_yml.exists() {
@@ -70,6 +72,15 @@ pub fn run() -> Result<()> {
         fs::write(&dot_bender_yml, "").context("Failed to create bendis_workspace/.bender.yml")?;
         println!(
             "  {} Created blank bendis_workspace/.bender.yml",
+            "✓".green()
+        );
+    }
+
+    if !source_policy.exists() || fs::read_to_string(&source_policy)?.trim().is_empty() {
+        fs::write(&source_policy, DEFAULT_SOURCE_POLICY)
+            .context("Failed to create bendis_workspace/source-policy.toml")?;
+        println!(
+            "  {} Created bendis_workspace/source-policy.toml",
             "✓".green()
         );
     }
