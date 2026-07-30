@@ -228,6 +228,36 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
         executable
     }
 
+    fn install_lfs_recording_git(fixture: &Fixture) -> PathBuf {
+        let executable = fixture.base.join("real-bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "config" ] && [ "${2:-}" = "--get" ] && [ "${3:-}" = "lfs.url" ]; then
+  printf 'git@code.ihep.ac.cn:heris/heris-platform/common_cells.git\n'
+  exit 0
+fi
+printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+        executable
+    }
+
+    fn install_fake_git_lfs(fixture: &Fixture, version: &str) {
+        let executable = fixture.base.join("bin/git-lfs");
+        write(
+            &executable,
+            &format!("#!/bin/sh\nset -eu\nprintf 'git-lfs/{version} (test)\\n'\n"),
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_path_recording_git(fixture: &Fixture) {
         let executable = fixture.base.join("bin/git");
         write(
@@ -941,6 +971,43 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
                 format!("clone\n{source}\ncheckout\n")
             );
         }
+    }
+
+    #[test]
+    fn git_gate_forces_pure_ssh_for_ihep_lfs_transfers() {
+        let fixture = Fixture::new("git-gate-lfs");
+        install_source_policy(&fixture);
+        install_fake_git_lfs(&fixture, "3.7.1");
+        let gate = install_git_gate(&fixture);
+        let real_git = install_lfs_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        let output = Command::new(&gate)
+            .args(["lfs", "pull"])
+            .current_dir(fixture.project())
+            .env("PATH", fixture_path(&fixture))
+            .env("BENDIS_GIT_GATE", "1")
+            .env(
+                "BENDIS_SOURCE_POLICY",
+                fixture
+                    .project()
+                    .join("bendis_workspace/source-policy.toml"),
+            )
+            .env("BENDIS_REAL_GIT", &real_git)
+            .env("BENDIS_TEST_GIT_LOG", &log)
+            .env("HOME", fixture.base.join("home"))
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "gate rejected LFS: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "-c\nlfs.sshtransfer=always\nlfs\npull\n"
+        );
     }
 
     #[test]

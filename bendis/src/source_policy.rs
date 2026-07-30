@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const POLICY_VERSION: u32 = 1;
 const ENFORCEMENT_FORMAT_EPOCH: u32 = 1;
+const MINIMUM_GIT_LFS_VERSION: (u64, u64, u64) = (3, 5, 1);
 const PULP_PREFIX: &str = "github.com/pulp-platform/";
 const PULP_HTTPS_PREFIX: &str = "https://github.com/pulp-platform/";
 const PULP_SSH_PREFIX: &str = "ssh://git@github.com/pulp-platform/";
@@ -389,6 +390,68 @@ fn git_url_rule_matches_policy(replacement: &str, instead_of: &str) -> bool {
         && [PULP_HTTPS_PREFIX, PULP_SSH_PREFIX, PULP_SCP_PREFIX].contains(&instead_of)
 }
 
+fn verify_git_lfs() -> Result<()> {
+    let git_lfs = find_executable("git-lfs").context(
+        "Git LFS 3.5.1 or newer is required for selected dependencies\n\
+         install or upgrade Git LFS, then run `git lfs install`",
+    )?;
+    let output = Command::new(git_lfs)
+        .arg("version")
+        .output()
+        .context("failed to query Git LFS version")?;
+    let version = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find_map(parse_git_lfs_version)
+        .context("failed to parse `git-lfs version` output")?;
+    if version < MINIMUM_GIT_LFS_VERSION {
+        bail!(
+            "Git LFS 3.5.1 or newer is required for selected dependencies; \
+             found {}.{}.{}\n\
+             install or upgrade Git LFS, then run `git lfs install`",
+            version.0,
+            version.1,
+            version.2
+        );
+    }
+    Ok(())
+}
+
+fn parse_git_lfs_version(token: &str) -> Option<(u64, u64, u64)> {
+    let mut components = token.strip_prefix("git-lfs/")?.split('.');
+    Some((
+        components.next()?.parse().ok()?,
+        components.next()?.parse().ok()?,
+        components
+            .next()?
+            .split(|character: char| !character.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?,
+    ))
+}
+
+fn configured_lfs_url(git: &Path) -> Result<Option<String>> {
+    let output = Command::new(git)
+        .args(["config", "--get", "lfs.url"])
+        .output()
+        .context("failed to inspect the Git LFS URL")?;
+    if output.status.success() {
+        return Ok(Some(
+            String::from_utf8(output.stdout)
+                .context("Git LFS URL is not valid UTF-8")?
+                .trim()
+                .to_string(),
+        ));
+    }
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    bail!(
+        "failed to inspect the Git LFS URL: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
 pub fn is_git_gate_invocation() -> bool {
     env::var_os("BENDIS_GIT_GATE").as_deref() == Some(OsStr::new("1"))
         && env::args_os()
@@ -403,10 +466,25 @@ pub fn run_git_gate() -> Result<()> {
         env::var_os("BENDIS_SOURCE_POLICY").context("BENDIS_SOURCE_POLICY is not set")?;
     let real_git = env::var_os("BENDIS_REAL_GIT").context("BENDIS_REAL_GIT is not set")?;
     let policy = SourcePolicy::load(Path::new(&policy_path))?;
-    let arguments: Vec<_> = env::args_os()
+    let mut arguments: Vec<_> = env::args_os()
         .skip(1)
         .map(|argument| policy.rewrite_git_argument(&argument))
         .collect();
+    if arguments.first().and_then(|argument| argument.to_str()) == Some("lfs") {
+        verify_git_lfs()?;
+        if arguments.get(1).and_then(|argument| argument.to_str()) == Some("pull")
+            && configured_lfs_url(Path::new(&real_git))?
+                .is_some_and(|url| url.starts_with(IHEP_PREFIX))
+        {
+            arguments.splice(
+                0..0,
+                [
+                    std::ffi::OsString::from("-c"),
+                    std::ffi::OsString::from("lfs.sshtransfer=always"),
+                ],
+            );
+        }
+    }
     let status = Command::new(real_git)
         .args(arguments)
         .status()
