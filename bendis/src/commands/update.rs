@@ -15,6 +15,35 @@ struct ConflictCleanupResult {
     preserved: Vec<String>,
 }
 
+struct ActiveConfigSnapshot {
+    bender: Vec<u8>,
+    overrides: Vec<u8>,
+    lock: Vec<u8>,
+}
+
+impl ActiveConfigSnapshot {
+    fn capture(root: &Path) -> Result<Self> {
+        Ok(Self {
+            bender: fs::read(root.join("Bender.yml"))
+                .context("Failed to snapshot normal Bender.yml")?,
+            overrides: fs::read(root.join(".bender.yml"))
+                .context("Failed to snapshot normal .bender.yml")?,
+            lock: fs::read(root.join("Bender.lock"))
+                .context("Failed to snapshot normal Bender.lock")?,
+        })
+    }
+
+    fn restore(&self, root: &Path) -> Result<()> {
+        fs::write(root.join("Bender.yml"), &self.bender)
+            .context("Failed to restore normal Bender.yml")?;
+        fs::write(root.join(".bender.yml"), &self.overrides)
+            .context("Failed to restore normal .bender.yml")?;
+        fs::write(root.join("Bender.lock"), &self.lock)
+            .context("Failed to restore normal Bender.lock")?;
+        Ok(())
+    }
+}
+
 pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
@@ -104,11 +133,18 @@ pub fn run(hard: bool) -> Result<()> {
     }
 
     if hard {
+        let normal_config = ActiveConfigSnapshot::capture(&root_dir)?;
         println!("Preparing AegisRTL workspace...");
         let result = match hardening::run(&root_dir) {
             Ok(result) => result,
             Err(error) => {
-                eprintln!("Hardening failed; local RTL dependencies were not activated");
+                if let Err(restore_error) = normal_config.restore(&root_dir) {
+                    eprintln!("Hardening failed; normal dependency configuration could not be restored");
+                    return Err(error.context(format!(
+                        "failed to restore normal dependency configuration: {restore_error:#}"
+                    )));
+                }
+                eprintln!("Hardening failed; normal dependency configuration restored");
                 return Err(error);
             }
         };

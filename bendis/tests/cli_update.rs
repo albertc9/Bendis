@@ -79,6 +79,31 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_failing_hard_update_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${3:-}" = "script" ]; then
+  printf '{"srcs":[]}\n'
+elif [ "${1:-}" = "-d" ]; then
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+elif [ "${1:-}" = "--local" ] && [ "${2:-}" = "--git-submodules" ]; then
+  mkdir -p .bender/git/checkouts
+elif [ "${1:-}" = "checkout" ]; then
+  mkdir -p .bender/git/checkouts
+elif [ "${1:-}" = "--local" ] && [ "${2:-}" = "update" ]; then
+  printf 'packages:\n  partial: {}\n' > Bender.lock
+  exit 23
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     #[test]
     fn update_rejects_path_dependencies_outside_the_project() {
         for unsafe_path in [
@@ -119,5 +144,51 @@ fi
                 "must remain\n"
             );
         }
+    }
+
+    #[test]
+    fn hard_update_restores_normal_configuration_when_activation_fails() {
+        let fixture = Fixture::new("hard-rollback");
+        let project = fixture.project();
+        let normal_bender =
+            "package:\n  name: root\nsources:\n  - hw/core.sv\n";
+        let normal_overrides = "overrides: {}\n";
+        let normal_lock = "packages: {}\n";
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            normal_bender,
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            normal_overrides,
+        );
+        write(project.join("hw/core.sv"), "module core; endmodule\n");
+        write(
+            project.join("target/fpga/kcu105/tcl/run.tcl"),
+            "set FPGA_RTL rtl\nset FPGA_IPS ips\nset CONSTRS constraints\n",
+        );
+        fs::create_dir_all(fixture.base.join("aegisrtl")).unwrap();
+        install_failing_hard_update_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update", "--hard"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("Hardening failed; normal dependency configuration restored"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.yml")).unwrap(),
+            normal_bender
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".bender.yml")).unwrap(),
+            normal_overrides
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.lock")).unwrap(),
+            normal_lock
+        );
     }
 }
