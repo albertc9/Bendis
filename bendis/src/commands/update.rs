@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -46,6 +46,83 @@ impl ActiveConfigSnapshot {
     }
 }
 
+struct FileSnapshot {
+    path: PathBuf,
+    contents: Option<Vec<u8>>,
+}
+
+struct TrackedConfigurationSnapshot {
+    files: Vec<FileSnapshot>,
+}
+
+impl TrackedConfigurationSnapshot {
+    fn capture(root: &Path, workspace: &Path) -> Result<Self> {
+        let paths = [
+            root.join("Bender.yml"),
+            root.join(".bender.yml"),
+            root.join("Bender.lock"),
+            root.join(".gitignore"),
+            workspace.join("Bender.lock"),
+            workspace.join("source-policy.toml"),
+            workspace.join(".gitignore"),
+        ];
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let contents = if path.exists() {
+                    Some(
+                        fs::read(&path)
+                            .with_context(|| format!("Failed to snapshot {}", path.display()))?,
+                    )
+                } else {
+                    None
+                };
+                Ok(FileSnapshot { path, contents })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { files })
+    }
+
+    fn restore(&self) -> Result<()> {
+        for file in &self.files {
+            match &file.contents {
+                Some(contents) => fs::write(&file.path, contents)
+                    .with_context(|| format!("Failed to restore {}", file.path.display()))?,
+                None if file.path.exists() => fs::remove_file(&file.path)
+                    .with_context(|| format!("Failed to remove {}", file.path.display()))?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct TrackedConfigurationTransaction {
+    snapshot: TrackedConfigurationSnapshot,
+    committed: bool,
+}
+
+impl TrackedConfigurationTransaction {
+    fn begin(root: &Path, workspace: &Path) -> Result<Self> {
+        Ok(Self {
+            snapshot: TrackedConfigurationSnapshot::capture(root, workspace)?,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for TrackedConfigurationTransaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.snapshot.restore();
+        }
+    }
+}
+
 pub fn run(hard: bool) -> Result<()> {
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
@@ -83,6 +160,7 @@ pub fn run(hard: bool) -> Result<()> {
     }
     let mut source_policy = SourcePolicy::load(&source_policy_path)?;
     let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &mut source_policy)?;
+    let mut transaction = TrackedConfigurationTransaction::begin(&root_dir, &bendis_dir)?;
 
     // Check bendis_workspace/.gitignore if enabled in config
     let mut gitignore_warning = None;
@@ -131,6 +209,7 @@ pub fn run(hard: bool) -> Result<()> {
     // Step 8: Verify
     verify_completion(&root_dir)?;
     git_gate.commit_policy_transition()?;
+    transaction.commit();
     for repository in git_gate.retired_exceptions() {
         println!("Source policy: retired GitHub exception {repository}");
     }

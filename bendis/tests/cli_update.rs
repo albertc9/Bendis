@@ -304,6 +304,23 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_failing_candidate_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "-d" ]; then
+  printf 'packages:\n  partial: {}\n' > ./bendis_workspace/Bender.lock
+  exit 23
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_failing_hard_update_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -868,6 +885,58 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap();
         assert!(!updated_policy.contains("[[exception]]"));
         assert!(!updated_policy.contains("missing_core"));
+    }
+
+    #[test]
+    fn failed_update_restores_every_tracked_dependency_configuration_file() {
+        let fixture = Fixture::new("candidate-rollback");
+        let project = fixture.project();
+        let root_bender = "package:\n  name: active-root\n";
+        let root_overrides = "overrides:\n  active: { path: \"hw/active\" }\n";
+        let root_lock = "packages:\n  active: {}\n";
+        let workspace_bender = "package:\n  name: candidate-root\n";
+        let workspace_overrides = "overrides: {}\n";
+        let workspace_lock = "packages:\n  previous: {}\n";
+        install_source_policy(&fixture);
+        let policy =
+            fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap();
+        write(project.join("Bender.yml"), root_bender);
+        write(project.join(".bender.yml"), root_overrides);
+        write(project.join("Bender.lock"), root_lock);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            workspace_bender,
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            workspace_overrides,
+        );
+        write(project.join("bendis_workspace/Bender.lock"), workspace_lock);
+        install_failing_candidate_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(!output.status.success());
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.yml")).unwrap(),
+            root_bender
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".bender.yml")).unwrap(),
+            root_overrides
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.lock")).unwrap(),
+            root_lock
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/Bender.lock")).unwrap(),
+            workspace_lock
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/source-policy.toml")).unwrap(),
+            policy
+        );
     }
 
     #[test]
