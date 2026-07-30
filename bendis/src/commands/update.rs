@@ -479,7 +479,7 @@ pub fn run(hard: bool) -> Result<()> {
     )?;
     git_gate.verify_lfs_support_in(&candidate.root)?;
     verify_completion(&candidate.root)?;
-    let source_summary = source_policy.summarize_lock(&candidate.root.join("Bender.lock"))?;
+    let source_summary = git_gate.summarize_sources(&source_policy, &candidate.root)?;
 
     // Step 4: Refuse to overwrite tracked inputs changed during resolution.
     if let Err(error) = transaction.ensure_unchanged() {

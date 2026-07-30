@@ -256,17 +256,18 @@ impl SourcePolicy {
         Ok(())
     }
 
-    pub fn summarize_lock(&self, path: &Path) -> Result<SourcePolicySummary> {
-        let lock = fs::read_to_string(path).with_context(|| {
+    fn summarize_tree(&self, root: &Path, git: &Path) -> Result<SourcePolicySummary> {
+        let lock_path = root.join("Bender.lock");
+        let lock = fs::read_to_string(&lock_path).with_context(|| {
             format!(
                 "failed to read resolved dependency graph: {}",
-                path.display()
+                lock_path.display()
             )
         })?;
         let value: serde_yaml::Value = serde_yaml::from_str(&lock).with_context(|| {
             format!(
                 "failed to parse resolved dependency graph: {}",
-                path.display()
+                lock_path.display()
             )
         })?;
         let mut ihep = BTreeSet::new();
@@ -275,6 +276,14 @@ impl SourcePolicy {
         collect_source_summary(
             self,
             &value,
+            &mut ihep,
+            &mut github_exceptions,
+            &mut outside_scope,
+        )?;
+        collect_gitmodule_source_summary(
+            self,
+            git,
+            &root.join(".bender/git/checkouts"),
             &mut ihep,
             &mut github_exceptions,
             &mut outside_scope,
@@ -383,6 +392,14 @@ impl GitGateEnvironment {
         }
         Ok(())
     }
+
+    pub fn summarize_sources(
+        &self,
+        policy: &SourcePolicy,
+        root: &Path,
+    ) -> Result<SourcePolicySummary> {
+        policy.summarize_tree(root, &self.real_git)
+    }
 }
 
 impl Drop for GitGateEnvironment {
@@ -460,22 +477,7 @@ fn collect_source_summary(
 ) -> Result<()> {
     match value {
         serde_yaml::Value::String(url) => {
-            if let Some(repository) = ihep_repository_name(url) {
-                ihep.insert(format!("{PULP_PREFIX}{repository}"));
-            } else if let Some(repository) = pulp_repository_name(url) {
-                let identity = format!("{PULP_PREFIX}{repository}");
-                if policy
-                    .exception
-                    .iter()
-                    .any(|exception| exception.repository == identity)
-                {
-                    github_exceptions.insert(identity);
-                } else {
-                    bail!("governed GitHub source remained after policy resolution: {identity}");
-                }
-            } else if let Some(identity) = github_repository_identity(url) {
-                outside_scope.insert(identity);
-            }
+            collect_source_url(policy, url, ihep, github_exceptions, outside_scope)?;
         }
         serde_yaml::Value::Sequence(values) => {
             for value in values {
@@ -497,6 +499,96 @@ fn collect_source_summary(
             )?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn collect_source_url(
+    policy: &SourcePolicy,
+    url: &str,
+    ihep: &mut BTreeSet<String>,
+    github_exceptions: &mut BTreeSet<String>,
+    outside_scope: &mut BTreeSet<String>,
+) -> Result<()> {
+    if let Some(repository) = ihep_repository_name(url) {
+        ihep.insert(format!("{PULP_PREFIX}{repository}"));
+    } else if let Some(repository) = pulp_repository_name(url) {
+        let identity = format!("{PULP_PREFIX}{repository}");
+        if policy
+            .exception
+            .iter()
+            .any(|exception| exception.repository == identity)
+        {
+            github_exceptions.insert(identity);
+        } else {
+            bail!("governed GitHub source remained after policy resolution: {identity}");
+        }
+    } else if let Some(identity) = github_repository_identity(url) {
+        outside_scope.insert(identity);
+    }
+    Ok(())
+}
+
+fn collect_gitmodule_source_summary(
+    policy: &SourcePolicy,
+    git: &Path,
+    checkouts: &Path,
+    ihep: &mut BTreeSet<String>,
+    github_exceptions: &mut BTreeSet<String>,
+    outside_scope: &mut BTreeSet<String>,
+) -> Result<()> {
+    if !checkouts.is_dir() {
+        return Ok(());
+    }
+    let mut directories = vec![checkouts.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(&directory).with_context(|| {
+            format!(
+                "failed to scan dependency checkout: {}",
+                directory.display()
+            )
+        })? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if entry.file_name() != OsStr::new(".git") {
+                    directories.push(entry.path());
+                }
+                continue;
+            }
+            if !file_type.is_file() || entry.file_name() != OsStr::new(".gitmodules") {
+                continue;
+            }
+
+            let content = fs::read_to_string(entry.path()).with_context(|| {
+                format!(
+                    "failed to read dependency submodules: {}",
+                    entry.path().display()
+                )
+            })?;
+            let repository = entry
+                .path()
+                .parent()
+                .context("dependency .gitmodules has no parent directory")?
+                .to_path_buf();
+            let mut parent = None;
+            for url in content.lines().filter_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "url").then(|| value.trim())
+            }) {
+                let logical = if url.starts_with("./") || url.starts_with("../") {
+                    let parent_url = match &parent {
+                        Some(parent) => parent,
+                        None => parent.insert(logical_parent_git_url_in(git, &repository)?),
+                    };
+                    resolve_relative_git_url(parent_url, url)?
+                } else {
+                    url.to_string()
+                };
+                let canonical = policy.canonical_git_url(&logical);
+                collect_source_url(policy, &canonical, ihep, github_exceptions, outside_scope)?;
+            }
+        }
     }
     Ok(())
 }
@@ -667,6 +759,52 @@ fn logical_parent_git_url(git: &Path) -> Result<String> {
             OsStr::new("origin"),
         ],
         "inspect the logical submodule parent source",
+    )?
+    .context("Bender database repository has no logical origin URL")
+}
+
+fn logical_parent_git_url_in(git: &Path, repository: &Path) -> Result<String> {
+    let origin = git_output(
+        git,
+        &[
+            OsStr::new("-C"),
+            repository.as_os_str(),
+            OsStr::new("remote"),
+            OsStr::new("get-url"),
+            OsStr::new("origin"),
+        ],
+        "inspect the dependency submodule parent origin",
+    )?
+    .context("dependency submodule parent has no origin URL")?;
+
+    let local_path = origin
+        .strip_prefix("file://")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let path = PathBuf::from(&origin);
+            if path.is_absolute() || path.starts_with(".") {
+                Some(path)
+            } else {
+                None
+            }
+        });
+    let Some(mut local_path) = local_path else {
+        return Ok(origin);
+    };
+    if local_path.is_relative() {
+        local_path = repository.join(local_path);
+    }
+
+    git_output(
+        git,
+        &[
+            OsStr::new("-C"),
+            local_path.as_os_str(),
+            OsStr::new("remote"),
+            OsStr::new("get-url"),
+            OsStr::new("origin"),
+        ],
+        "inspect the logical dependency submodule parent source",
     )?
     .context("Bender database repository has no logical origin URL")
 }

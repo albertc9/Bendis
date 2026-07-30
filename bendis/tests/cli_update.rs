@@ -255,7 +255,15 @@ packages:
     dependencies: []
 EOF
 elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
-  mkdir -p .bender
+  mkdir -p .bender/git/checkouts/fpnew/.git
+  cat > .bender/git/checkouts/fpnew/.gitmodules <<'EOF'
+[submodule "fpu_div_sqrt_mvp"]
+	path = src/fpu_div_sqrt_mvp
+	url = https://github.com/pulp-platform/fpu_div_sqrt_mvp.git
+[submodule "export_fig"]
+	path = tb/export_fig
+	url = https://github.com/altmany/export_fig.git
+EOF
 fi
 "#,
         );
@@ -1399,11 +1407,12 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            stdout.contains("Source policy: 1 IHEP, 1 GitHub exception, 1 outside scope"),
+            stdout.contains("Source policy: 2 IHEP, 1 GitHub exception, 2 outside scope"),
             "missing summary: {stdout}"
         );
         assert!(stdout.contains("GitHub exception: github.com/pulp-platform/missing_core"));
         assert!(stdout.contains("Outside scope: github.com/lowRISC/opentitan"));
+        assert!(stdout.contains("Outside scope: github.com/altmany/export_fig"));
         assert!(!stdout.contains("IHEP: github.com/pulp-platform/common_cells"));
     }
 
