@@ -206,6 +206,27 @@ exit 0
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_lfs_dependency_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+if [ "${1:-}" = "-d" ]; then
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
+  mkdir -p .bender/git/checkouts/lfs_dep
+  printf '*.bin filter=lfs diff=lfs merge=lfs -text\n' > .bender/git/checkouts/lfs_dep/.gitattributes
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_git_gate(fixture: &Fixture) -> PathBuf {
         let gate = fixture.base.join("gate/git");
         fs::create_dir_all(gate.parent().unwrap()).unwrap();
@@ -1007,6 +1028,39 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
             "-c\nlfs.sshtransfer=always\nlfs\npull\n"
+        );
+    }
+
+    #[test]
+    fn update_rejects_an_lfs_dependency_when_git_lfs_is_too_old() {
+        let fixture = Fixture::new("old-git-lfs");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        install_fake_git_lfs(&fixture, "3.4.0");
+        install_lfs_dependency_bender(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(
+                "Git LFS 3.5.1 or newer is required for selected dependencies; found 3.4.0"
+            ) && stderr.contains("install or upgrade Git LFS")
+                && stderr.contains("git lfs install"),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            !project.join("Bender.yml").exists(),
+            "active dependency files were committed before Git LFS validation"
         );
     }
 

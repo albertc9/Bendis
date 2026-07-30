@@ -462,6 +462,7 @@ pub fn run(hard: bool) -> Result<()> {
         println!("  No changes detected, checking local dependency cache...");
     }
     run_bender_checkout_in_root_with_gate(&candidate.root, Path::new("bender"), Some(&git_gate))?;
+    git_gate.verify_lfs_support_in(&candidate.root)?;
     verify_completion(&candidate.root)?;
 
     // Step 4: Refuse to overwrite tracked inputs changed during resolution.

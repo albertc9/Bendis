@@ -329,6 +329,13 @@ impl GitGateEnvironment {
     pub fn database_dir(&self) -> &Path {
         &self.database_dir
     }
+
+    pub fn verify_lfs_support_in(&self, root: &Path) -> Result<()> {
+        if tree_uses_lfs(root)? {
+            verify_git_lfs()?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for GitGateEnvironment {
@@ -414,6 +421,31 @@ fn verify_git_lfs() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn tree_uses_lfs(path: &Path) -> Result<bool> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(false);
+    }
+    if metadata.is_file() {
+        if path.file_name() != Some(OsStr::new(".gitattributes")) {
+            return Ok(false);
+        }
+        return Ok(fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?
+            .contains("filter=lfs"));
+    }
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(path).with_context(|| format!("failed to scan {}", path.display()))? {
+        if tree_uses_lfs(&entry?.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn parse_git_lfs_version(token: &str) -> Option<(u64, u64, u64)> {
