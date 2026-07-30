@@ -41,6 +41,10 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    if source_policy::is_git_gate_invocation() {
+        return source_policy::run_git_gate();
+    }
+
     // Parse first so help and version do not depend on user configuration.
     let cli = Cli::parse();
 

@@ -2,6 +2,7 @@
 mod unix {
     use std::fs;
     use std::fs::File;
+    use std::os::unix::fs::symlink;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Output, Stdio};
@@ -151,6 +152,28 @@ exit 0
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn install_git_gate(fixture: &Fixture) -> PathBuf {
+        let gate = fixture.base.join("gate/git");
+        fs::create_dir_all(gate.parent().unwrap()).unwrap();
+        symlink(env!("CARGO_BIN_EXE_bendis"), &gate).unwrap();
+        gate
+    }
+
+    fn install_recording_git(fixture: &Fixture) -> PathBuf {
+        let executable = fixture.base.join("real-bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+        executable
     }
 
     fn install_failing_hard_update_bender(fixture: &Fixture) {
@@ -435,6 +458,46 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             assert!(
                 !project.join("bender-invoked").exists(),
                 "Bender was started for invalid policy {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_gate_rewrites_supported_pulp_urls_to_ihep_ssh() {
+        let fixture = Fixture::new("git-gate-rewrite");
+        install_source_policy(&fixture);
+        let gate = install_git_gate(&fixture);
+        let real_git = install_recording_git(&fixture);
+        let log = fixture.base.join("git-arguments");
+
+        for source in [
+            "https://github.com/pulp-platform/common_cells.git",
+            "ssh://git@github.com/pulp-platform/common_cells.git",
+            "git@github.com:pulp-platform/common_cells.git",
+        ] {
+            let output = Command::new(&gate)
+                .args(["clone", source, "checkout"])
+                .env("BENDIS_GIT_GATE", "1")
+                .env(
+                    "BENDIS_SOURCE_POLICY",
+                    fixture
+                        .project()
+                        .join("bendis_workspace/source-policy.toml"),
+                )
+                .env("BENDIS_REAL_GIT", &real_git)
+                .env("BENDIS_TEST_GIT_LOG", &log)
+                .env("HOME", fixture.base.join("home"))
+                .output()
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "gate rejected {source}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                "clone\ngit@code.ihep.ac.cn:heris/heris-platform/common_cells.git\ncheckout\n"
             );
         }
     }

@@ -1,8 +1,11 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 const POLICY_VERSION: u32 = 1;
 const PULP_PREFIX: &str = "github.com/pulp-platform/";
@@ -88,4 +91,54 @@ impl SourcePolicy {
         }
         Ok(())
     }
+
+    fn rewrite_git_argument(&self, argument: &OsStr) -> std::ffi::OsString {
+        let Some(argument) = argument.to_str() else {
+            return argument.to_os_string();
+        };
+        let Some(repository) = pulp_repository_name(argument) else {
+            return argument.into();
+        };
+        format!("{}{repository}.git", self.rewrite[0].to).into()
+    }
+}
+
+fn pulp_repository_name(url: &str) -> Option<&str> {
+    let path = url
+        .strip_prefix("https://github.com/pulp-platform/")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/pulp-platform/"))
+        .or_else(|| url.strip_prefix("git@github.com:pulp-platform/"))?;
+    let repository = path.strip_suffix(".git").unwrap_or(path);
+    if repository.is_empty() || repository.contains('/') {
+        return None;
+    }
+    Some(repository)
+}
+
+pub fn is_git_gate_invocation() -> bool {
+    env::var_os("BENDIS_GIT_GATE").as_deref() == Some(OsStr::new("1"))
+        && env::args_os()
+            .next()
+            .as_deref()
+            .and_then(|argument| Path::new(argument).file_name())
+            == Some(OsStr::new("git"))
+}
+
+pub fn run_git_gate() -> Result<()> {
+    let policy_path =
+        env::var_os("BENDIS_SOURCE_POLICY").context("BENDIS_SOURCE_POLICY is not set")?;
+    let real_git = env::var_os("BENDIS_REAL_GIT").context("BENDIS_REAL_GIT is not set")?;
+    let policy = SourcePolicy::load(Path::new(&policy_path))?;
+    let arguments: Vec<_> = env::args_os()
+        .skip(1)
+        .map(|argument| policy.rewrite_git_argument(&argument))
+        .collect();
+    let status = Command::new(real_git)
+        .args(arguments)
+        .status()
+        .context("failed to run real Git")?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
