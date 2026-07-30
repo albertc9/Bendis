@@ -12,6 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const POLICY_VERSION: u32 = 1;
 const ENFORCEMENT_FORMAT_EPOCH: u32 = 1;
 const PULP_PREFIX: &str = "github.com/pulp-platform/";
+const PULP_HTTPS_PREFIX: &str = "https://github.com/pulp-platform/";
+const PULP_SSH_PREFIX: &str = "ssh://git@github.com/pulp-platform/";
+const PULP_SCP_PREFIX: &str = "git@github.com:pulp-platform/";
 const IHEP_PREFIX: &str = "git@code.ihep.ac.cn:heris/heris-platform/";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -186,6 +189,54 @@ impl SourcePolicy {
         self.exception = active;
         Ok(retired)
     }
+
+    fn verify_git_url_rewrites(&self, git: &Path) -> Result<()> {
+        let output = Command::new(git)
+            .args([
+                "config",
+                "--show-origin",
+                "--get-regexp",
+                r"^url\..*\.insteadof$",
+            ])
+            .output()
+            .context("failed to inspect Git URL rewrites")?;
+        if !output.status.success() {
+            if output.status.code() == Some(1) {
+                return Ok(());
+            }
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "failed to inspect Git URL rewrites: {}",
+                if detail.is_empty() {
+                    format!("Git exited with {}", output.status)
+                } else {
+                    detail
+                }
+            );
+        }
+
+        let rules = String::from_utf8(output.stdout)
+            .context("Git URL rewrite configuration is not valid UTF-8")?;
+        for line in rules.lines().filter(|line| !line.trim().is_empty()) {
+            let (origin, setting) = line
+                .split_once('\t')
+                .with_context(|| format!("unable to parse Git URL rewrite: {line}"))?;
+            let (key, instead_of) = setting
+                .split_once(char::is_whitespace)
+                .with_context(|| format!("unable to parse Git URL rewrite: {line}"))?;
+            let replacement = key
+                .strip_prefix("url.")
+                .and_then(|key| key.strip_suffix(".insteadof"))
+                .with_context(|| format!("unable to parse Git URL rewrite: {line}"))?;
+
+            if git_url_rule_overlaps_policy(replacement, instead_of)
+                && !git_url_rule_matches_policy(replacement, instead_of)
+            {
+                bail!("conflicting Git URL rewrite in {origin}: {key}={instead_of}");
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct GitGateEnvironment {
@@ -202,6 +253,7 @@ pub struct GitGateEnvironment {
 impl GitGateEnvironment {
     pub fn create(root: &Path, policy_path: &Path, policy: &mut SourcePolicy) -> Result<Self> {
         let real_git = find_executable("git").context("Git is not installed or not in PATH")?;
+        policy.verify_git_url_rewrites(&real_git)?;
         let retired_exceptions = policy.resolve_exception_mirrors(&real_git)?;
         let executable = env::current_exe().context("failed to resolve the Bendis executable")?;
         let nonce = SystemTime::now()
@@ -303,14 +355,34 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 
 fn pulp_repository_name(url: &str) -> Option<&str> {
     let path = url
-        .strip_prefix("https://github.com/pulp-platform/")
-        .or_else(|| url.strip_prefix("ssh://git@github.com/pulp-platform/"))
-        .or_else(|| url.strip_prefix("git@github.com:pulp-platform/"))?;
+        .strip_prefix(PULP_HTTPS_PREFIX)
+        .or_else(|| url.strip_prefix(PULP_SSH_PREFIX))
+        .or_else(|| url.strip_prefix(PULP_SCP_PREFIX))?;
     let repository = path.strip_suffix(".git").unwrap_or(path);
     if repository.is_empty() || repository.contains('/') {
         return None;
     }
     Some(repository)
+}
+
+fn prefixes_overlap(left: &str, right: &str) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn git_url_rule_overlaps_policy(replacement: &str, instead_of: &str) -> bool {
+    [
+        PULP_HTTPS_PREFIX,
+        PULP_SSH_PREFIX,
+        PULP_SCP_PREFIX,
+        IHEP_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| prefixes_overlap(replacement, prefix) || prefixes_overlap(instead_of, prefix))
+}
+
+fn git_url_rule_matches_policy(replacement: &str, instead_of: &str) -> bool {
+    replacement == IHEP_PREFIX
+        && [PULP_HTTPS_PREFIX, PULP_SSH_PREFIX, PULP_SCP_PREFIX].contains(&instead_of)
 }
 
 pub fn is_git_gate_invocation() -> bool {

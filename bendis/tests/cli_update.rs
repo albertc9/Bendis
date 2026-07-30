@@ -235,6 +235,7 @@ fi
             &executable,
             r#"#!/bin/sh
 set -eu
+if [ "${1:-}" = "config" ]; then exit 1; fi
 printf 'ssh: connect to host code.ihep.ac.cn port 22: Operation timed out\n' >&2
 exit 128
 "#,
@@ -701,6 +702,42 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             "unexpected error: {stderr}"
         );
         assert!(!project.join("bender-invoked").exists());
+    }
+
+    #[test]
+    fn update_rejects_conflicting_user_git_url_rewrite_before_starting_bender() {
+        let fixture = Fixture::new("conflicting-git-rewrite");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(
+            fixture.base.join("home/.gitconfig"),
+            "[url \"https://github.com/\"]\n\
+             \tinsteadOf = git@code.ihep.ac.cn:\n",
+        );
+        install_recording_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("conflicting Git URL rewrite")
+                && stderr.contains("url.https://github.com/.insteadof")
+                && stderr.contains(".gitconfig"),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            !project.join("bender-invoked").exists(),
+            "Bender was started before Git configuration validation"
+        );
     }
 
     #[test]
