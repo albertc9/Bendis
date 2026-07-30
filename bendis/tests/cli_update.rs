@@ -185,6 +185,22 @@ exit 17
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_non_candidate_mutating_hardener(fixture: &Fixture) {
+        let executable = fixture.base.join("aegisrtl/scripts/harden.sh");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+test "$1" = ".aegis/effective-rtl.json"
+printf '# changed by hardener\n' >> target/fpga/kcu105/tcl/run.tcl
+printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     #[test]
     fn update_rejects_path_dependencies_outside_the_project() {
         for unsafe_path in [
@@ -297,6 +313,52 @@ exit 17
             output
                 .stderr
                 .contains("error: bender update in bendis_workspace/ failed")
+        );
+    }
+
+    #[test]
+    fn hard_update_rejects_changes_to_non_candidate_inputs() {
+        let fixture = Fixture::new("non-candidate-change");
+        let project = fixture.project();
+        let normal_bender =
+            "package:\n  name: root\nsources:\n  - hw/core.sv\n";
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            normal_bender,
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(project.join("hw/core.sv"), "module core; endmodule\n");
+        write(
+            project.join("target/fpga/kcu105/tcl/run.tcl"),
+            "set FPGA_RTL rtl\nset FPGA_IPS ips\nset CONSTRS constraints\n",
+        );
+        fs::create_dir_all(fixture.base.join("aegisrtl")).unwrap();
+        install_failing_hard_update_bender(&fixture);
+        install_non_candidate_mutating_hardener(&fixture);
+
+        let output = fixture.run_bendis(&["update", "--hard"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(
+                "AegisRTL hardening script changed non-candidate input: \
+                 target/fpga/kcu105/tcl/run.tcl"
+            ),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.yml")).unwrap(),
+            normal_bender
+        );
+        assert!(
+            fixture
+                .base
+                .join("aegisrtl/.aegis/aegisrtl-report.json")
+                .is_file()
         );
     }
 }

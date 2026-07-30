@@ -206,10 +206,19 @@ pub fn execute_hardener(aegis: &Path, manifest: &EffectiveRtlManifest) -> Result
     if before_packages != after_packages {
         bail!("AegisRTL hardening script changed a package Bender.yml");
     }
-    let changed_files = before_sources
-        .iter()
-        .filter_map(|(path, hash)| (after_sources.get(path) != Some(hash)).then_some(path.clone()))
-        .collect();
+    let mut changed_files = Vec::new();
+    for input in &manifest.inputs {
+        if after_sources.get(&input.path) == before_sources.get(&input.path) {
+            continue;
+        }
+        if !input.candidate {
+            bail!(
+                "AegisRTL hardening script changed non-candidate input: {}",
+                input.path
+            );
+        }
+        changed_files.push(input.path.clone());
+    }
     let result = HardeningResult {
         status,
         changed_files,
@@ -225,10 +234,10 @@ fn source_hashes(
     manifest: &EffectiveRtlManifest,
 ) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
-    for input in manifest.inputs.iter().filter(|input| input.candidate) {
+    for input in &manifest.inputs {
         let path = aegis.join(&input.path);
         if !path.is_file() {
-            bail!("hardening candidate does not exist: {}", input.path);
+            bail!("hardening input does not exist: {}", input.path);
         }
         hashes.insert(input.path.clone(), file_hash(&path)?);
     }
