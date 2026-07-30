@@ -1,13 +1,16 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const POLICY_VERSION: u32 = 1;
+const ENFORCEMENT_FORMAT_EPOCH: u32 = 1;
 const PULP_PREFIX: &str = "github.com/pulp-platform/";
 const IHEP_PREFIX: &str = "git@code.ihep.ac.cn:heris/heris-platform/";
 
@@ -101,6 +104,108 @@ impl SourcePolicy {
         };
         format!("{}{repository}.git", self.rewrite[0].to).into()
     }
+
+    fn fingerprint(&self) -> String {
+        let mut rewrites: Vec<_> = self
+            .rewrite
+            .iter()
+            .map(|rule| (&rule.from, &rule.to))
+            .collect();
+        rewrites.sort();
+        let mut exceptions: Vec<_> = self
+            .exception
+            .iter()
+            .map(|exception| &exception.repository)
+            .collect();
+        exceptions.sort();
+
+        let mut digest = Sha256::new();
+        digest.update(format!(
+            "schema={}\nepoch={ENFORCEMENT_FORMAT_EPOCH}\n",
+            self.version
+        ));
+        for (from, to) in rewrites {
+            digest.update(format!("rewrite={from}\0{to}\n"));
+        }
+        for repository in exceptions {
+            digest.update(format!("exception={repository}\n"));
+        }
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+pub struct GitGateEnvironment {
+    gate_dir: PathBuf,
+    real_git: PathBuf,
+    policy_path: PathBuf,
+    database_dir: PathBuf,
+}
+
+impl GitGateEnvironment {
+    pub fn create(root: &Path, policy_path: &Path, policy: &SourcePolicy) -> Result<Self> {
+        let real_git = find_executable("git").context("Git is not installed or not in PATH")?;
+        let executable = env::current_exe().context("failed to resolve the Bendis executable")?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos();
+        let gate_dir =
+            env::temp_dir().join(format!("bendis-git-gate-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&gate_dir).context("failed to create temporary Git gate directory")?;
+        fs::copy(&executable, gate_dir.join("git"))
+            .context("failed to expose the Bendis Git gate")?;
+
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("failed to resolve project root: {}", root.display()))?;
+        let policy_path = policy_path.canonicalize().with_context(|| {
+            format!("failed to resolve source policy: {}", policy_path.display())
+        })?;
+        let database_dir = root
+            .join("bendis_workspace/.bender/policy-db")
+            .join(policy.fingerprint());
+
+        Ok(Self {
+            gate_dir,
+            real_git,
+            policy_path,
+            database_dir,
+        })
+    }
+
+    pub fn apply(&self, command: &mut Command) -> Result<()> {
+        let mut paths = vec![self.gate_dir.clone()];
+        if let Some(existing) = env::var_os("PATH") {
+            paths.extend(env::split_paths(&existing));
+        }
+        let path = env::join_paths(paths).context("failed to construct Git gate PATH")?;
+        command
+            .env("PATH", path)
+            .env("BENDIS_GIT_GATE", "1")
+            .env("BENDIS_SOURCE_POLICY", &self.policy_path)
+            .env("BENDIS_REAL_GIT", &self.real_git)
+            .env("BENDER_DB_DIR", &self.database_dir);
+        Ok(())
+    }
+}
+
+impl Drop for GitGateEnvironment {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.gate_dir);
+    }
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| candidate.canonicalize().ok())
 }
 
 fn pulp_repository_name(url: &str) -> Option<&str> {

@@ -176,6 +176,48 @@ printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
         executable
     }
 
+    fn install_path_recording_git(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/git");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$BENDIS_TEST_GIT_LOG"
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn install_policy_exercising_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "-d" ]; then
+  printf '%s\n' "${BENDER_DB_DIR:-missing}" > bender-db-dir
+  git clone https://github.com/pulp-platform/common_cells.git checkout
+  cat > ./bendis_workspace/Bender.lock <<'EOF'
+packages:
+  common_cells:
+    revision: abc123
+    version: 1.0.0
+    source:
+      Git: https://github.com/pulp-platform/common_cells.git
+    dependencies: []
+EOF
+elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
+  mkdir -p .bender
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_failing_hard_update_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -500,6 +542,56 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
                 "clone\ngit@code.ihep.ac.cn:heris/heris-platform/common_cells.git\ncheckout\n"
             );
         }
+    }
+
+    #[test]
+    fn update_runs_bender_through_the_git_gate_and_an_isolated_database() {
+        let fixture = Fixture::new("update-git-gate");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n\
+             dependencies:\n\
+               common_cells: { git: \"https://github.com/pulp-platform/common_cells.git\", version: 1.0 }\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_path_recording_git(&fixture);
+        install_policy_exercising_bender(&fixture);
+        let git_log = fixture.base.join("git-arguments");
+        let mut paths = vec![fixture.base.join("bin")];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let path = std::env::join_paths(paths).unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .arg("update")
+            .current_dir(&project)
+            .env("PATH", path)
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .env("BENDIS_TEST_GIT_LOG", &git_log)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&git_log).unwrap(),
+            "clone\ngit@code.ihep.ac.cn:heris/heris-platform/common_cells.git\ncheckout\n"
+        );
+        let database = fs::read_to_string(project.join("bender-db-dir")).unwrap();
+        assert!(
+            database.contains("bendis_workspace/.bender/policy-db/"),
+            "unexpected database path: {database}"
+        );
     }
 
     #[test]

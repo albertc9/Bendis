@@ -8,7 +8,7 @@ use std::thread;
 
 use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
-use crate::source_policy::SourcePolicy;
+use crate::source_policy::{GitGateEnvironment, SourcePolicy};
 use crate::utils::config::{self, BendisConfig};
 
 #[derive(Default)]
@@ -81,7 +81,8 @@ pub fn run(hard: bool) -> Result<()> {
              update the project repository or create the policy file"
         );
     }
-    let _source_policy = SourcePolicy::load(&source_policy_path)?;
+    let source_policy = SourcePolicy::load(&source_policy_path)?;
+    let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &source_policy)?;
 
     // Check bendis_workspace/.gitignore if enabled in config
     let mut gitignore_warning = None;
@@ -100,7 +101,7 @@ pub fn run(hard: bool) -> Result<()> {
 
     // Step 2: Run bender update in bendis_workspace directory
     println!("  Preparing cache files (it may take long)...");
-    run_bender_update_in_bendis(&bendis_dir, cfg.silent_mode == 1)?;
+    run_bender_update_in_bendis(&bendis_dir, cfg.silent_mode == 1, &git_gate)?;
 
     // Step 3: Run format converter
     println!("  Converting URLs...");
@@ -121,7 +122,7 @@ pub fn run(hard: bool) -> Result<()> {
     } else {
         println!("  No changes detected, checking local dependency cache...");
     }
-    run_bender_checkout_in_root(&root_dir, Path::new("bender"))?;
+    run_bender_checkout_in_root_with_gate(&root_dir, Path::new("bender"), Some(&git_gate))?;
 
     // Step 7: Clean up based on storage_saving_mode
     println!("  Cleaning up cache...");
@@ -204,9 +205,14 @@ fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path
     Ok(())
 }
 
-fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
+fn run_bender_update_in_bendis(
+    bendis_dir: &Path,
+    silent: bool,
+    git_gate: &GitGateEnvironment,
+) -> Result<()> {
     let mut cmd = Command::new("bender");
     cmd.args(["-d", "./bendis_workspace", "update"]);
+    git_gate.apply(&mut cmd)?;
 
     // Always capture output for error logging
     cmd.stdout(Stdio::piped());
@@ -292,10 +298,24 @@ fn read_bender_lines<R: Read>(reader: R, silent: bool, stderr: bool) -> io::Resu
     Ok(lines)
 }
 
+#[cfg(test)]
 fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
-    let local = Command::new(bender)
+    run_bender_checkout_in_root_with_gate(root_dir, bender, None)
+}
+
+fn run_bender_checkout_in_root_with_gate(
+    root_dir: &Path,
+    bender: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<()> {
+    let mut local = Command::new(bender);
+    local
         .args(["--local", "--git-submodules", "false", "checkout"])
-        .current_dir(root_dir)
+        .current_dir(root_dir);
+    if let Some(git_gate) = git_gate {
+        git_gate.apply(&mut local)?;
+    }
+    let local = local
         .output()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
     if local.status.success() && checkouts_have_complete_submodules(root_dir)? {
@@ -303,9 +323,12 @@ fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
     }
 
     println!("  Local checkout could not be completed; retrying with remote access");
-    let remote = Command::new(bender)
-        .arg("checkout")
-        .current_dir(root_dir)
+    let mut remote = Command::new(bender);
+    remote.arg("checkout").current_dir(root_dir);
+    if let Some(git_gate) = git_gate {
+        git_gate.apply(&mut remote)?;
+    }
+    let remote = remote
         .output()
         .context("Failed to retry bender checkout with remote access")?;
     if !remote.status.success() {
