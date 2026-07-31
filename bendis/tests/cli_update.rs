@@ -1870,7 +1870,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
-    fn next_update_recovers_tracked_configuration_after_sigint() {
+    fn next_update_recovers_tracked_configuration_and_removes_stale_candidate_after_sigint() {
         let fixture = Fixture::new("sigint-recovery");
         let project = fixture.project();
         let root_bender = "package:\n  name: active-root\n";
@@ -1931,6 +1931,23 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             .args(["-TERM", bender_pid.trim()])
             .status();
         assert!(!interrupted_status.success());
+        let state_dir = project.join("bendis_workspace/.bendis");
+        let candidates_after_interrupt: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("candidate-")
+                    .then_some(entry.path())
+            })
+            .collect();
+        assert_eq!(
+            candidates_after_interrupt.len(),
+            1,
+            "SIGINT did not leave the candidate needed by this recovery test"
+        );
 
         install_failing_candidate_bender(&fixture);
         let recovery = fixture.run_bendis(&["update"]);
@@ -1959,6 +1976,16 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert!(!project
             .join("bendis_workspace/.bendis/transaction.json")
             .exists());
+        assert!(
+            fs::read_dir(&state_dir).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("candidate-")
+            }),
+            "the next update retained an interrupted dependency candidate"
+        );
     }
 
     #[test]

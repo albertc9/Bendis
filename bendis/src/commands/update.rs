@@ -336,6 +336,48 @@ impl ProjectUpdateLock {
     }
 }
 
+fn cleanup_stale_candidates(workspace: &Path) -> Result<usize> {
+    let state_dir = workspace.join(".bendis");
+    if !state_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let mut removed = 0;
+    for entry in fs::read_dir(&state_dir)
+        .with_context(|| format!("Failed to scan {}", state_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(identifier) = name.strip_prefix("candidate-") else {
+            continue;
+        };
+        let mut components = identifier.split('-');
+        let generated_name = matches!(
+            (components.next(), components.next(), components.next()),
+            (Some(pid), Some(nonce), None)
+                if !pid.is_empty()
+                    && pid.bytes().all(|byte| byte.is_ascii_digit())
+                    && !nonce.is_empty()
+                    && nonce.bytes().all(|byte| byte.is_ascii_digit())
+        );
+        if !generated_name {
+            continue;
+        }
+
+        let path = entry.path();
+        fs::remove_dir_all(&path)
+            .with_context(|| format!("Failed to remove stale candidate {}", path.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 struct CandidateState {
     root: PathBuf,
     workspace: PathBuf,
@@ -429,6 +471,12 @@ pub fn run(hard: bool) -> Result<()> {
     let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
     if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
         println!("Recovered an interrupted Bendis update");
+    }
+    let removed_candidates = cleanup_stale_candidates(&bendis_dir)?;
+    if removed_candidates == 1 {
+        println!("Removed 1 stale dependency candidate");
+    } else if removed_candidates > 1 {
+        println!("Removed {removed_candidates} stale dependency candidates");
     }
     let source_policy_path = bendis_dir.join("source-policy.toml");
     if !source_policy_path.is_file() {
