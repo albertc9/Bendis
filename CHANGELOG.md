@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.1 - 07-30-2026
+### Fixed
+- Remove stale dependency candidates left by interrupted updates before starting the next update.
+
 ## 0.6.0 - 07-29-2026
 ### Added
 - Add a tracked source policy that maps the Pulp GitHub namespace to IHEP SSH mirrors.

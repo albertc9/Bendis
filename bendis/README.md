@@ -39,7 +39,7 @@ A patch tool for Bender to work better in the HERIS project.
 cargo install bendis
 ```
 
-Bendis 0.6.0 requires Bender 0.32.1 or newer and Git in `PATH`.
+Bendis 0.6.1 requires Bender 0.32.1 or newer and Git in `PATH`.
 Git LFS 3.5.1 or newer is required only when the selected dependency graph uses
 LFS. On macOS:
 

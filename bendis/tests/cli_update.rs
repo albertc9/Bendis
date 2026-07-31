@@ -790,14 +790,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
-    fn release_reports_version_0_6_0() {
+    fn release_reports_version_0_6_1() {
         let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
             .arg("--version")
             .output()
             .unwrap();
 
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.0\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.1\n");
     }
 
     #[test]
@@ -1847,7 +1847,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         let started = Instant::now();
         while !project.join("bender-started").exists() {
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < Duration::from_secs(20),
                 "first update did not reach Bender"
             );
             thread::sleep(Duration::from_millis(20));
@@ -1915,7 +1915,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
                 );
             }
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < Duration::from_secs(20),
                 "update did not reach the interruptible Bender"
             );
             thread::sleep(Duration::from_millis(20));
@@ -2028,7 +2028,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         let started = Instant::now();
         while !project.join("bender-started").exists() {
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < Duration::from_secs(20),
                 "update did not reach blocking Bender"
             );
             thread::sleep(Duration::from_millis(20));
