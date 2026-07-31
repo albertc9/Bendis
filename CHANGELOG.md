@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.1 - 07-30-2026
+### Fixed
+- Remove stale dependency candidates left by interrupted updates before starting the next update.
+
+## 0.6.0 - 07-29-2026
+### Added
+- Add a tracked source policy that maps the Pulp GitHub namespace to IHEP SSH mirrors.
+- Enforce the policy recursively through Bender Git operations, plugins, submodules, Git LFS, and hardening.
+- Add isolated policy databases, disposable resolution candidates, interruption recovery, and concise source summaries.
+
+### Changed
+- Require unmodified Bender 0.32.1 or newer for dependency updates.
+- Require Git LFS 3.5.1 or newer only when selected dependencies use LFS, and force IHEP LFS transfers over SSH.
+- Make `bendis update` the supported update path for policy-managed projects.
+
+### Fixed
+- Reject conflicting Git URL rewrites and Bender settings that could bypass source enforcement.
+- Serialize updates per project and preserve tracked dependency inputs across failures and interruptions.
+
+## 0.5.13 - 07-29-2026
+### Fixed
+- Reject project-local path dependencies that escape the project or overlap `bendis_workspace/`.
+- Restore the normal active Bender configuration when hard-mode activation fails.
+- Drain Bender stdout and stderr concurrently to prevent update deadlocks.
+- Reject AegisRTL changes to non-candidate manifest inputs and missing manifest inputs.
+
+### Added
+- Add CLI integration coverage for update safety and hardening contracts.
+- Add Rust formatting, Clippy, and test checks to GitHub Actions.
+
 ## 0.5.12 - 07-12-2026
 ### Fixed
 - Remove numbered conflict copies of generated Bender configuration and lock files after a successful update.

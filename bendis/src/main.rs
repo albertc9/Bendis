@@ -1,5 +1,6 @@
 mod commands;
 mod converter;
+mod source_policy;
 mod utils;
 
 use anyhow::Result;
@@ -13,7 +14,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(name = "bendis")]
 #[command(about = "A wrapper and patch tool for Bender to work better in Heris project", long_about = None)]
 #[command(version = VERSION)]
-#[command(after_help = "Hardening:\n  bendis update --hard    Prepare and activate RTL through AegisRTL\n\nOther Bender commands are passed through by Bendis.")]
+#[command(
+    after_help = "Hardening:\n  bendis update --hard    Prepare and activate RTL through AegisRTL\n\nOther Bender commands are passed through by Bendis."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -38,6 +41,10 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    if source_policy::is_git_gate_invocation() {
+        return source_policy::run_git_gate();
+    }
+
     // Parse first so help and version do not depend on user configuration.
     let cli = Cli::parse();
 

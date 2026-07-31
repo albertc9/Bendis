@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::process::Command;
 
-use crate::utils::config::{BendisConfig, get_config_path};
+use crate::utils::config::{get_config_path, BendisConfig};
 
 pub fn run() -> Result<()> {
     let config_path = get_config_path()?;
@@ -27,7 +27,12 @@ pub fn run() -> Result<()> {
     let status = Command::new(&editor)
         .arg(&config_path)
         .status()
-        .with_context(|| format!("Failed to open editor '{}'. Make sure it is installed.", editor))?;
+        .with_context(|| {
+            format!(
+                "Failed to open editor '{}'. Make sure it is installed.",
+                editor
+            )
+        })?;
 
     if !status.success() {
         anyhow::bail!("Editor exited with non-zero status");

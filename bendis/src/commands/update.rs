@@ -1,18 +1,443 @@
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::hardening::{self, HardeningStatus};
 use crate::converter::format;
+use crate::source_policy::{GitGateEnvironment, SourcePolicy};
 use crate::utils::config::{self, BendisConfig};
+
+const TRACKED_TRANSACTION_PATHS: &[&str] = &[
+    "Bender.yml",
+    ".bender.yml",
+    "Bender.lock",
+    ".gitignore",
+    "bendis_workspace/Bender.lock",
+    "bendis_workspace/Bender.yml",
+    "bendis_workspace/.bender.yml",
+    "bendis_workspace/source-policy.toml",
+    "bendis_workspace/.gitignore",
+];
 
 #[derive(Default)]
 struct ConflictCleanupResult {
     removed: usize,
     preserved: Vec<String>,
+}
+
+struct ActiveConfigSnapshot {
+    bender: Vec<u8>,
+    overrides: Vec<u8>,
+    lock: Vec<u8>,
+}
+
+impl ActiveConfigSnapshot {
+    fn capture(root: &Path) -> Result<Self> {
+        Ok(Self {
+            bender: fs::read(root.join("Bender.yml"))
+                .context("Failed to snapshot normal Bender.yml")?,
+            overrides: fs::read(root.join(".bender.yml"))
+                .context("Failed to snapshot normal .bender.yml")?,
+            lock: fs::read(root.join("Bender.lock"))
+                .context("Failed to snapshot normal Bender.lock")?,
+        })
+    }
+
+    fn restore(&self, root: &Path) -> Result<()> {
+        fs::write(root.join("Bender.yml"), &self.bender)
+            .context("Failed to restore normal Bender.yml")?;
+        fs::write(root.join(".bender.yml"), &self.overrides)
+            .context("Failed to restore normal .bender.yml")?;
+        fs::write(root.join("Bender.lock"), &self.lock)
+            .context("Failed to restore normal Bender.lock")?;
+        Ok(())
+    }
+}
+
+struct FileSnapshot {
+    path: PathBuf,
+    contents: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TransactionJournal {
+    files: Vec<TransactionJournalEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TransactionJournalEntry {
+    path: String,
+    existed: bool,
+    backup: Option<String>,
+}
+
+struct TrackedConfigurationSnapshot {
+    root: PathBuf,
+    files: Vec<FileSnapshot>,
+}
+
+impl TrackedConfigurationSnapshot {
+    fn capture(root: &Path, workspace: &Path) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", root.display()))?;
+        workspace
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", workspace.display()))?;
+        let files = TRACKED_TRANSACTION_PATHS
+            .iter()
+            .map(|relative| root.join(relative))
+            .map(|path| {
+                let contents = if path.exists() {
+                    Some(
+                        fs::read(&path)
+                            .with_context(|| format!("Failed to snapshot {}", path.display()))?,
+                    )
+                } else {
+                    None
+                };
+                Ok(FileSnapshot { path, contents })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { root, files })
+    }
+
+    fn restore(&self) -> Result<()> {
+        for file in &self.files {
+            match &file.contents {
+                Some(contents) => fs::write(&file.path, contents)
+                    .with_context(|| format!("Failed to restore {}", file.path.display()))?,
+                None if file.path.exists() => fs::remove_file(&file.path)
+                    .with_context(|| format!("Failed to remove {}", file.path.display()))?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn journal(&self) -> Result<TransactionJournal> {
+        let files = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let path = file
+                    .path
+                    .strip_prefix(&self.root)
+                    .with_context(|| {
+                        format!("Tracked path is outside project: {}", file.path.display())
+                    })?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                Ok(TransactionJournalEntry {
+                    path,
+                    existed: file.contents.is_some(),
+                    backup: file.contents.as_ref().map(|_| format!("{index}.backup")),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TransactionJournal { files })
+    }
+
+    fn changed_path(&self) -> Result<Option<String>> {
+        for file in &self.files {
+            let current = if file.path.exists() {
+                Some(
+                    fs::read(&file.path)
+                        .with_context(|| format!("Failed to compare {}", file.path.display()))?,
+                )
+            } else {
+                None
+            };
+            if current != file.contents {
+                let relative = file
+                    .path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&file.path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Ok(Some(relative));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct TrackedConfigurationTransaction {
+    snapshot: TrackedConfigurationSnapshot,
+    journal_path: PathBuf,
+    backup_dir: PathBuf,
+    committed: bool,
+}
+
+impl TrackedConfigurationTransaction {
+    fn recover(root: &Path, workspace: &Path) -> Result<bool> {
+        let state_dir = workspace.join(".bendis");
+        let journal_path = state_dir.join("transaction.json");
+        let backup_dir = state_dir.join("transaction-backups");
+        let temporary_journal = state_dir.join("transaction.json.tmp");
+        if !journal_path.is_file() {
+            if backup_dir.exists() {
+                fs::remove_dir_all(&backup_dir)
+                    .context("Failed to remove orphaned transaction backups")?;
+            }
+            if temporary_journal.exists() {
+                fs::remove_file(&temporary_journal)
+                    .context("Failed to remove orphaned transaction journal")?;
+            }
+            return Ok(false);
+        }
+
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", root.display()))?;
+        let journal: TransactionJournal = serde_json::from_slice(
+            &fs::read(&journal_path).context("Failed to read interrupted transaction journal")?,
+        )
+        .context("Failed to parse interrupted transaction journal")?;
+        for entry in journal.files {
+            if !TRACKED_TRANSACTION_PATHS.contains(&entry.path.as_str()) {
+                bail!(
+                    "transaction journal contains an unsupported path: {}",
+                    entry.path
+                );
+            }
+            let target = root.join(&entry.path);
+            if entry.existed {
+                let backup = entry.backup.context("transaction backup name is missing")?;
+                if backup.contains('/') || backup.contains('\\') {
+                    bail!("transaction journal contains an invalid backup name");
+                }
+                let contents = fs::read(backup_dir.join(backup))
+                    .with_context(|| format!("Failed to read backup for {}", entry.path))?;
+                fs::write(&target, contents)
+                    .with_context(|| format!("Failed to recover {}", target.display()))?;
+            } else if target.exists() {
+                fs::remove_file(&target)
+                    .with_context(|| format!("Failed to recover {}", target.display()))?;
+            }
+        }
+        fs::remove_file(&journal_path).context("Failed to clear recovered transaction journal")?;
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)
+                .context("Failed to clear recovered transaction backups")?;
+        }
+        Ok(true)
+    }
+
+    fn begin(root: &Path, workspace: &Path) -> Result<Self> {
+        let snapshot = TrackedConfigurationSnapshot::capture(root, workspace)?;
+        let state_dir = workspace.join(".bendis");
+        let journal_path = state_dir.join("transaction.json");
+        let temporary_journal = state_dir.join("transaction.json.tmp");
+        let backup_dir = state_dir.join("transaction-backups");
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)
+                .context("Failed to clear previous transaction backups")?;
+        }
+        fs::create_dir_all(&backup_dir).context("Failed to create transaction backup directory")?;
+
+        let journal = snapshot.journal()?;
+        for (file, entry) in snapshot.files.iter().zip(&journal.files) {
+            if let (Some(contents), Some(backup)) = (&file.contents, &entry.backup) {
+                fs::write(backup_dir.join(backup), contents)
+                    .with_context(|| format!("Failed to back up {}", entry.path))?;
+            }
+        }
+        let journal_bytes = serde_json::to_vec_pretty(&journal)
+            .context("Failed to serialize transaction journal")?;
+        fs::write(&temporary_journal, journal_bytes)
+            .context("Failed to stage transaction journal")?;
+        fs::rename(&temporary_journal, &journal_path)
+            .context("Failed to activate transaction journal")?;
+
+        Ok(Self {
+            snapshot,
+            journal_path,
+            backup_dir,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        fs::remove_file(&self.journal_path).context("Failed to commit transaction journal")?;
+        self.committed = true;
+        if self.backup_dir.exists() {
+            fs::remove_dir_all(&self.backup_dir)
+                .context("Failed to remove committed transaction backups")?;
+        }
+        Ok(())
+    }
+
+    fn ensure_unchanged(&self) -> Result<()> {
+        if let Some(path) = self.snapshot.changed_path()? {
+            bail!("tracked dependency input changed during update: {path}");
+        }
+        Ok(())
+    }
+
+    fn cancel_without_restore(&mut self) -> Result<()> {
+        fs::remove_file(&self.journal_path).context("Failed to cancel transaction journal")?;
+        self.committed = true;
+        if self.backup_dir.exists() {
+            fs::remove_dir_all(&self.backup_dir)
+                .context("Failed to remove cancelled transaction backups")?;
+        }
+        Ok(())
+    }
+
+    fn clear_journal(&self) {
+        let _ = fs::remove_file(&self.journal_path);
+        let _ = fs::remove_dir_all(&self.backup_dir);
+    }
+}
+
+impl Drop for TrackedConfigurationTransaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.snapshot.restore();
+            self.clear_journal();
+        }
+    }
+}
+
+struct ProjectUpdateLock {
+    _file: File,
+}
+
+impl ProjectUpdateLock {
+    fn acquire(workspace: &Path) -> Result<Self> {
+        let state_dir = workspace.join(".bendis");
+        fs::create_dir_all(&state_dir)
+            .context("Failed to create bendis_workspace/.bendis transaction directory")?;
+        let path = state_dir.join("update.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("Failed to open {}", path.display()))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                bail!("another Bendis update is already running for this project")
+            }
+            Err(error) => Err(error).context("Failed to acquire the Bendis project update lock"),
+        }
+    }
+}
+
+fn cleanup_stale_candidates(workspace: &Path) -> Result<usize> {
+    let state_dir = workspace.join(".bendis");
+    if !state_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let mut removed = 0;
+    for entry in fs::read_dir(&state_dir)
+        .with_context(|| format!("Failed to scan {}", state_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(identifier) = name.strip_prefix("candidate-") else {
+            continue;
+        };
+        let mut components = identifier.split('-');
+        let generated_name = matches!(
+            (components.next(), components.next(), components.next()),
+            (Some(pid), Some(nonce), None)
+                if !pid.is_empty()
+                    && pid.bytes().all(|byte| byte.is_ascii_digit())
+                    && !nonce.is_empty()
+                    && nonce.bytes().all(|byte| byte.is_ascii_digit())
+        );
+        if !generated_name {
+            continue;
+        }
+
+        let path = entry.path();
+        fs::remove_dir_all(&path)
+            .with_context(|| format!("Failed to remove stale candidate {}", path.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+struct CandidateState {
+    root: PathBuf,
+    workspace: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct EffectiveBenderConfig {
+    db_dir: Option<PathBuf>,
+    git: String,
+}
+
+impl CandidateState {
+    fn create(root: &Path, workspace: &Path) -> Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos();
+        let candidate_root = workspace
+            .join(".bendis")
+            .join(format!("candidate-{}-{nonce}", std::process::id()));
+        let candidate_workspace = candidate_root.join("bendis_workspace");
+        fs::create_dir_all(&candidate_workspace)
+            .context("Failed to create candidate dependency workspace")?;
+
+        for name in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+            let source = workspace.join(name);
+            if source.is_file() {
+                fs::copy(&source, candidate_workspace.join(name))
+                    .with_context(|| format!("Failed to stage bendis_workspace/{name}"))?;
+            }
+        }
+        fs::copy(
+            candidate_workspace.join(".bender.yml"),
+            candidate_root.join(".bender.yml"),
+        )
+        .context("Failed to stage candidate root .bender.yml")?;
+
+        for directory in config::extract_path_dependencies()? {
+            let source = root.join(&directory);
+            if source.is_dir() {
+                config::copy_dir_recursive(&source, &candidate_workspace.join(&directory))
+                    .with_context(|| format!("Failed to stage local dependency {directory}"))?;
+                config::copy_dir_recursive(&source, &candidate_root.join(&directory))
+                    .with_context(|| {
+                        format!("Failed to stage root local dependency {directory}")
+                    })?;
+            }
+        }
+
+        Ok(Self {
+            root: candidate_root,
+            workspace: candidate_workspace,
+        })
+    }
+}
+
+impl Drop for CandidateState {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 pub fn run(hard: bool) -> Result<()> {
@@ -43,53 +468,118 @@ pub fn run(hard: bool) -> Result<()> {
             "error: bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
         );
     }
-
-    // Check bendis_workspace/.gitignore if enabled in config
-    let mut gitignore_warning = None;
-    if cfg.gitignore_check == 1 {
-        if let Err(e) = config::check_bendis_gitignore() {
-            gitignore_warning = Some(e.to_string());
-        }
+    let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
+    if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
+        println!("Recovered an interrupted Bendis update");
     }
+    let removed_candidates = cleanup_stale_candidates(&bendis_dir)?;
+    if removed_candidates == 1 {
+        println!("Removed 1 stale dependency candidate");
+    } else if removed_candidates > 1 {
+        println!("Removed {removed_candidates} stale dependency candidates");
+    }
+    let source_policy_path = bendis_dir.join("source-policy.toml");
+    if !source_policy_path.is_file() {
+        bail!(
+            "source policy not found: bendis_workspace/source-policy.toml\n\
+             update the project repository or create the policy file"
+        );
+    }
+    let mut source_policy = SourcePolicy::load(&source_policy_path)?;
+    verify_bender_version()?;
+    let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &mut source_policy)?;
+    let mut transaction = TrackedConfigurationTransaction::begin(&root_dir, &bendis_dir)?;
 
-    // Step 1: Copy hw/ and target/ directories from root to bendis_workspace/
+    // Step 1: Synchronize ignored local dependencies and create a disposable candidate.
     println!("  Syncing hw/ and target/ directories to bendis_workspace/...");
     config::copy_root_dirs_to_bendis_workspace()?;
+    let candidate = CandidateState::create(&root_dir, &bendis_dir)?;
+    verify_bender_configuration(&candidate.workspace, &git_gate)?;
 
-    // Restore the authoritative workspace override before Bender searches parent configs.
-    restore_root_override_for_workspace_update(&bendis_dir, &root_dir)?;
-
-    // Step 2: Run bender update in bendis_workspace directory
+    // Step 2: Resolve and convert entirely inside the candidate root.
     println!("  Preparing cache files (it may take long)...");
-    run_bender_update_in_bendis(&bendis_dir, cfg.silent_mode == 1)?;
-
-    // Step 3: Run format converter
+    run_bender_update_in_bendis(
+        &candidate.root,
+        &candidate.workspace,
+        cfg.silent_mode == 1,
+        &git_gate,
+    )?;
     println!("  Converting URLs...");
-    let configs_changed = format::convert(&bendis_dir, &root_dir)?;
+    let configs_changed = format::convert(
+        &candidate.workspace,
+        &candidate.root,
+        &root_dir,
+        &source_policy,
+    )?;
 
-    // Step 4: Ensure bendis_workspace/.gitignore has required entries (hw/, target/)
-    println!("  Updating bendis_workspace/.gitignore...");
-    config::ensure_bendis_workspace_gitignore_entries()?;
-
-    // Step 5: Ensure root .gitignore does not contain hw/, target/
-    println!("  Updating root .gitignore...");
-    config::ensure_root_gitignore_excludes_hw_target()?;
-
-    // Step 6: Materialize the converted exact lock without resolving versions again.
+    // Step 3: Materialize and verify the candidate before touching active files.
     println!("  Checking for changes...");
     if configs_changed {
         println!("  Detected changes, checking out dependencies...");
     } else {
         println!("  No changes detected, checking local dependency cache...");
     }
-    run_bender_checkout_in_root(&root_dir, Path::new("bender"))?;
+    run_bender_checkout_in_root_with_gate(
+        &candidate.root,
+        Path::new("bender"),
+        Some(&git_gate),
+        true,
+    )?;
+    git_gate.verify_lfs_support_in(&candidate.root)?;
+    verify_completion(&candidate.root)?;
+    let source_summary = git_gate.summarize_sources(&source_policy, &candidate.root)?;
 
-    // Step 7: Clean up based on storage_saving_mode
+    // Step 4: Refuse to overwrite tracked inputs changed during resolution.
+    if let Err(error) = transaction.ensure_unchanged() {
+        transaction.cancel_without_restore()?;
+        return Err(error);
+    }
+
+    // Step 5: Activate the complete candidate under the recovery journal.
+    for name in ["Bender.yml", ".bender.yml", "Bender.lock"] {
+        fs::copy(candidate.root.join(name), root_dir.join(name))
+            .with_context(|| format!("Failed to activate {name}"))?;
+    }
+    fs::copy(
+        candidate.workspace.join("Bender.lock"),
+        bendis_dir.join("Bender.lock"),
+    )
+    .context("Failed to activate bendis_workspace/Bender.lock")?;
+    git_gate.commit_policy_transition()?;
+
+    let mut gitignore_warning = None;
+    if cfg.gitignore_check == 1 {
+        if let Err(e) = config::check_bendis_gitignore() {
+            gitignore_warning = Some(e.to_string());
+        }
+    }
+    println!("  Updating bendis_workspace/.gitignore...");
+    config::ensure_bendis_workspace_gitignore_entries()?;
+    println!("  Updating root .gitignore...");
+    config::ensure_root_gitignore_excludes_hw_target()?;
+
+    // The candidate proved remote materialization; activate the root checkout locally.
+    run_bender_checkout_in_root_with_gate(&root_dir, Path::new("bender"), Some(&git_gate), false)?;
     println!("  Cleaning up cache...");
     cleanup_bendis_workspace_bender_dir(&bendis_dir, cfg.storage_saving_mode == 1)?;
-
-    // Step 8: Verify
     verify_completion(&root_dir)?;
+    transaction.commit()?;
+    drop(candidate);
+    println!(
+        "Source policy: {} IHEP, {} GitHub exception, {} outside scope",
+        source_summary.ihep,
+        source_summary.github_exceptions.len(),
+        source_summary.outside_scope.len()
+    );
+    for repository in git_gate.retired_exceptions() {
+        println!("Switched to IHEP: {repository}");
+    }
+    for repository in &source_summary.github_exceptions {
+        println!("GitHub exception: {repository}");
+    }
+    for repository in &source_summary.outside_scope {
+        println!("Outside scope: {repository}");
+    }
 
     // Display gitignore warning if there was an issue
     if let Some(warning_msg) = gitignore_warning {
@@ -104,11 +594,20 @@ pub fn run(hard: bool) -> Result<()> {
     }
 
     if hard {
+        let normal_config = ActiveConfigSnapshot::capture(&root_dir)?;
         println!("Preparing AegisRTL workspace...");
-        let result = match hardening::run(&root_dir) {
+        let result = match hardening::run(&root_dir, &git_gate) {
             Ok(result) => result,
             Err(error) => {
-                eprintln!("Hardening failed; local RTL dependencies were not activated");
+                if let Err(restore_error) = normal_config.restore(&root_dir) {
+                    eprintln!(
+                        "Hardening failed; normal dependency configuration could not be restored"
+                    );
+                    return Err(error.context(format!(
+                        "failed to restore normal dependency configuration: {restore_error:#}"
+                    )));
+                }
+                eprintln!("Hardening failed; normal dependency configuration restored");
                 return Err(error);
             }
         };
@@ -130,6 +629,78 @@ pub fn run(hard: bool) -> Result<()> {
     Ok(())
 }
 
+fn verify_bender_version() -> Result<()> {
+    let output = Command::new("bender")
+        .arg("--version")
+        .output()
+        .context("Failed to run bender. Is bender installed and in PATH?")?;
+    if !output.status.success() {
+        bail!(
+            "failed to query Bender version: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (major, minor, patch) = text
+        .split_whitespace()
+        .find_map(parse_bender_version)
+        .context("failed to parse `bender --version` output")?;
+    if (major, minor, patch) < (0, 32, 1) {
+        bail!("Bender 0.32.1 or newer is required; found {major}.{minor}.{patch}");
+    }
+    Ok(())
+}
+
+fn verify_bender_configuration(
+    candidate_workspace: &Path,
+    git_gate: &GitGateEnvironment,
+) -> Result<()> {
+    let mut command = Command::new("bender");
+    command.arg("config").current_dir(candidate_workspace);
+    git_gate.apply(&mut command)?;
+    let output = command
+        .output()
+        .context("failed to inspect effective Bender configuration")?;
+    if !output.status.success() {
+        bail!(
+            "failed to inspect effective Bender configuration: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let config: EffectiveBenderConfig = serde_json::from_slice(&output.stdout)
+        .context("failed to parse effective Bender configuration")?;
+    if config.git != "git" {
+        bail!(
+            "Bender Git command must be the interceptable basename `git`; found {}",
+            config.git
+        );
+    }
+    if config.db_dir.as_deref() != Some(git_gate.database_dir()) {
+        bail!(
+            "Bender db_dir must use the isolated source-policy database; found {}",
+            config
+                .db_dir
+                .as_deref()
+                .map_or_else(|| "<unset>".into(), |path| path.display().to_string())
+        );
+    }
+    Ok(())
+}
+
+fn parse_bender_version(token: &str) -> Option<(u64, u64, u64)> {
+    let token = token.strip_prefix('v').unwrap_or(token);
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()?
+        .split(|character: char| !character.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
 fn hardening_completion_messages(result: &hardening::HardeningResult) -> Vec<String> {
     match result.status {
         HardeningStatus::Completed => vec![
@@ -146,6 +717,7 @@ fn hardening_completion_messages(result: &hardening::HardeningResult) -> Vec<Str
     }
 }
 
+#[cfg(test)]
 fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path) -> Result<()> {
     let source = bendis_dir.join(".bender.yml");
     if !source.is_file() {
@@ -156,9 +728,16 @@ fn restore_root_override_for_workspace_update(bendis_dir: &Path, root_dir: &Path
     Ok(())
 }
 
-fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
+fn run_bender_update_in_bendis(
+    candidate_root: &Path,
+    bendis_dir: &Path,
+    silent: bool,
+    git_gate: &GitGateEnvironment,
+) -> Result<()> {
     let mut cmd = Command::new("bender");
-    cmd.args(&["-d", "./bendis_workspace", "update"]);
+    cmd.args(["-d", "./bendis_workspace", "update"])
+        .current_dir(candidate_root);
+    git_gate.apply(&mut cmd)?;
 
     // Always capture output for error logging
     cmd.stdout(Stdio::piped());
@@ -168,35 +747,21 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
         .spawn()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
 
-    // Capture stdout and stderr
+    // Drain both pipes concurrently so one full pipe cannot block the child.
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut stderr_reader = BufReader::new(stderr);
-
-    let mut log_buffer = Vec::new();
-    let mut line = String::new();
-
-    // Read stdout
-    while stdout_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        if !silent {
-            print!("{}", line);
-        }
-        log_buffer.push(line.clone());
-        line.clear();
-    }
-
-    // Read stderr
-    while stderr_reader.read_line(&mut line).unwrap_or(0) > 0 {
-        if !silent {
-            eprint!("{}", line);
-        }
-        log_buffer.push(line.clone());
-        line.clear();
-    }
+    let stdout_thread = thread::spawn(move || read_bender_lines(stdout, silent, false));
+    let stderr_thread = thread::spawn(move || read_bender_lines(stderr, silent, true));
 
     let status = child.wait().context("Failed to wait for bender process")?;
+    let mut log_buffer = stdout_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout reader thread panicked"))??;
+    log_buffer.extend(
+        stderr_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("stderr reader thread panicked"))??,
+    );
 
     if !status.success() {
         // Always display full log on error, regardless of silent mode
@@ -238,20 +803,69 @@ fn run_bender_update_in_bendis(bendis_dir: &Path, silent: bool) -> Result<()> {
     Ok(())
 }
 
+fn read_bender_lines<R: Read>(reader: R, silent: bool, stderr: bool) -> io::Result<Vec<String>> {
+    let mut reader = BufReader::new(reader);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    loop {
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if !silent {
+            if stderr {
+                eprint!("{line}");
+            } else {
+                print!("{line}");
+            }
+        }
+        lines.push(std::mem::take(&mut line));
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
 fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
-    let local = Command::new(bender)
+    run_bender_checkout_in_root_with_gate(root_dir, bender, None, true)
+}
+
+fn run_bender_checkout_in_root_with_gate(
+    root_dir: &Path,
+    bender: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+    discard_local_checkouts_before_remote: bool,
+) -> Result<()> {
+    let mut local = Command::new(bender);
+    local
         .args(["--local", "--git-submodules", "false", "checkout"])
-        .current_dir(root_dir)
+        .current_dir(root_dir);
+    if let Some(git_gate) = git_gate {
+        git_gate.apply(&mut local)?;
+    }
+    let local = local
         .output()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
-    if local.status.success() && checkouts_have_complete_submodules(root_dir)? {
+    if local.status.success() && incomplete_checkout_submodule(root_dir, git_gate)?.is_none() {
         return Ok(());
     }
 
     println!("  Local checkout could not be completed; retrying with remote access");
-    let remote = Command::new(bender)
-        .arg("checkout")
-        .current_dir(root_dir)
+    if discard_local_checkouts_before_remote {
+        let checkouts = root_dir.join(".bender/git/checkouts");
+        if checkouts.is_dir() {
+            fs::remove_dir_all(&checkouts).with_context(|| {
+                format!(
+                    "Failed to discard incomplete candidate checkouts: {}",
+                    checkouts.display()
+                )
+            })?;
+        }
+    }
+    let mut remote = Command::new(bender);
+    remote.arg("checkout").current_dir(root_dir);
+    if let Some(git_gate) = git_gate {
+        git_gate.apply(&mut remote)?;
+    }
+    let remote = remote
         .output()
         .context("Failed to retry bender checkout with remote access")?;
     if !remote.status.success() {
@@ -259,16 +873,19 @@ fn run_bender_checkout_in_root(root_dir: &Path, bender: &Path) -> Result<()> {
         eprint!("{}", String::from_utf8_lossy(&remote.stderr));
         bail!("bender checkout failed in root directory");
     }
-    if !checkouts_have_complete_submodules(root_dir)? {
-        bail!("bender checkout did not produce complete dependency submodules");
+    if let Some(detail) = incomplete_checkout_submodule(root_dir, git_gate)? {
+        bail!("bender checkout did not produce complete dependency submodules: {detail}");
     }
     Ok(())
 }
 
-fn checkouts_have_complete_submodules(root_dir: &Path) -> Result<bool> {
+fn incomplete_checkout_submodule(
+    root_dir: &Path,
+    git_gate: Option<&GitGateEnvironment>,
+) -> Result<Option<String>> {
     let checkouts = root_dir.join(".bender/git/checkouts");
     if !checkouts.is_dir() {
-        return Ok(true);
+        return Ok(None);
     }
     for entry in fs::read_dir(&checkouts)
         .with_context(|| format!("Failed to read {}", checkouts.display()))?
@@ -277,22 +894,37 @@ fn checkouts_have_complete_submodules(root_dir: &Path) -> Result<bool> {
         if !path.is_dir() || !path.join(".git").exists() {
             continue;
         }
-        let submodules = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args(["submodule", "status", "--recursive"])
-            .current_dir(&path)
+            .current_dir(&path);
+        if let Some(git_gate) = git_gate {
+            git_gate.apply(&mut command)?;
+        }
+        let submodules = command
             .output()
             .with_context(|| format!("Failed to inspect submodules in {}", path.display()))?;
-        if !submodules.status.success()
-            || submodules
-                .stdout
-                .split(|byte| *byte == b'\n')
-                .filter(|line| !line.is_empty())
-                .any(|line| line.first() != Some(&b' '))
+        let package = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("<unknown>");
+        if !submodules.status.success() {
+            let detail = String::from_utf8_lossy(&submodules.stderr);
+            return Ok(Some(format!("{package}: {}", detail.trim())));
+        }
+        if let Some(line) = submodules
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .find(|line| line.first() != Some(&b' '))
         {
-            return Ok(false);
+            return Ok(Some(format!(
+                "{package}: {}",
+                String::from_utf8_lossy(line)
+            )));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 fn cleanup_bendis_workspace_bender_dir(bendis_dir: &Path, full_cleanup: bool) -> Result<()> {
@@ -438,7 +1070,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("bendis-conflict-root-override-{nonce}"));
         let workspace = root.join("bendis_workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(root.join(".bender.yml"), "overrides: {}\n").unwrap();
@@ -458,7 +1091,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-workspace-{nonce}"));
         let workspace = root.join("bendis_workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("Bender.lock"), "packages: {}\n").unwrap();
@@ -481,7 +1114,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let base: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-hard-{nonce}"));
         let root = base.join("heris-soc");
         let workspace = root.join("bendis_workspace");
         let aegis = base.join("aegisrtl");
@@ -509,7 +1142,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-{nonce}"));
+        let root: PathBuf = std::env::temp_dir().join(format!("bendis-conflict-ignore-{nonce}"));
         let workspace = root.join("bendis_workspace");
         fs::create_dir_all(root.join("Bender 4.yml")).unwrap();
         fs::create_dir_all(&workspace).unwrap();
@@ -624,6 +1257,50 @@ mod tests {
             fs::read_to_string(&log).unwrap(),
             "--local --git-submodules false checkout\ncheckout\n"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_checkout_removes_incomplete_candidate_before_remote_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("bendis-root-incomplete-{nonce}"));
+        let bin = root.join("fake-bender");
+        let log = root.join("calls.log");
+        fs::create_dir_all(root.join(".bender/git/db/core")).unwrap();
+        fs::write(root.join(".bender/git/db/core/marker"), "keep\n").unwrap();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = \"--local\" ]; then\n\
+                   mkdir -p .bender/git/checkouts/core/.git\n\
+                   exit 0\n\
+                 fi\n\
+                 [ ! -e .bender/git/checkouts/core ]\n\
+                 mkdir -p .bender/git/checkouts\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&bin).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&bin, permissions).unwrap();
+
+        run_bender_checkout_in_root(&root, &bin).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--local --git-submodules false checkout\ncheckout\n"
+        );
+        assert!(root.join(".bender/git/db/core/marker").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
