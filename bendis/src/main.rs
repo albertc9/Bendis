@@ -38,6 +38,12 @@ enum Commands {
     },
     /// Edit bendis configuration file
     Config,
+    /// Preview project-local inputs recognized from the authoritative Bender configuration
+    LocalInputs {
+        /// Emit stable machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -47,6 +53,10 @@ fn main() -> Result<()> {
 
     // Parse first so help and version do not depend on user configuration.
     let cli = Cli::parse();
+
+    if let Some(Commands::LocalInputs { json }) = &cli.command {
+        return commands::local_inputs::run(*json);
+    }
 
     let mut config = BendisConfig::load()?;
     let is_first_run = config.first_run == 1;
@@ -79,6 +89,9 @@ fn main() -> Result<()> {
         }
         Some(Commands::Config) => {
             commands::config::run()?;
+        }
+        Some(Commands::LocalInputs { .. }) => {
+            unreachable!("local-inputs returned before config load")
         }
         None => {
             // Pass through to bender
