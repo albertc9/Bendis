@@ -283,7 +283,7 @@ if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDE
 if [ "${1:-}" = "-d" ]; then
   printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
 elif [ "${1:-}" = "--local" ] || [ "${1:-}" = "checkout" ]; then
-  test -f hw/includes/core.sv
+  test -f rtl/includes/core.sv
   mkdir -p .bender
 fi
 "#,
@@ -775,7 +775,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
                 "unsafe path {unsafe_path:?} was accepted"
             );
             assert!(
-                stderr.contains("path dependency must stay within the project"),
+                [
+                    "Absolute project input",
+                    "outside the project root",
+                    "invalid project input",
+                    "portable collision",
+                ]
+                .iter()
+                .any(|message| stderr.contains(message)),
                 "unexpected error for {unsafe_path:?}: {stderr}"
             );
             assert_eq!(
@@ -1539,14 +1546,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         install_source_policy(&fixture);
         write(
             project.join("bendis_workspace/Bender.yml"),
-            "package:\n  name: root\nsources:\n  - hw/includes/core.sv\n",
+            "package:\n  name: root\nsources:\n  - rtl/includes/core.sv\n",
         );
         write(
             project.join("bendis_workspace/.bender.yml"),
             "overrides: {}\n",
         );
         write(
-            project.join("hw/includes/core.sv"),
+            project.join("rtl/includes/core.sv"),
             "module core; endmodule\n",
         );
         install_local_source_checking_bender(&fixture);
@@ -1559,9 +1566,11 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            fs::read_to_string(project.join("hw/includes/core.sv")).unwrap(),
+            fs::read_to_string(project.join("bendis_workspace/rtl/includes/core.sv")).unwrap(),
             "module core; endmodule\n"
         );
+        assert!(!project.join("bendis_workspace/hw").exists());
+        assert!(!project.join("bendis_workspace/target").exists());
     }
 
     #[test]

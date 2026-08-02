@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::hardening::{self, HardeningStatus};
+use super::local_inputs::{self, LocalInput, LocalInputKind};
 use crate::converter::format;
 use crate::source_policy::{GitGateEnvironment, SourcePolicy};
 use crate::utils::config::{self, BendisConfig};
@@ -390,7 +391,7 @@ struct EffectiveBenderConfig {
 }
 
 impl CandidateState {
-    fn create(root: &Path, workspace: &Path) -> Result<Self> {
+    fn create(root: &Path, workspace: &Path, inputs: &[LocalInput]) -> Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock is before the Unix epoch")?
@@ -415,16 +416,9 @@ impl CandidateState {
         )
         .context("Failed to stage candidate root .bender.yml")?;
 
-        for directory in config::extract_path_dependencies()? {
-            let source = root.join(&directory);
-            if source.is_dir() {
-                config::copy_dir_recursive(&source, &candidate_workspace.join(&directory))
-                    .with_context(|| format!("Failed to stage local dependency {directory}"))?;
-                config::copy_dir_recursive(&source, &candidate_root.join(&directory))
-                    .with_context(|| {
-                        format!("Failed to stage root local dependency {directory}")
-                    })?;
-            }
+        for input in inputs {
+            copy_project_local_input(root, &candidate_workspace, input)?;
+            copy_project_local_input(root, &candidate_root, input)?;
         }
 
         Ok(Self {
@@ -470,6 +464,7 @@ pub fn run(hard: bool) -> Result<()> {
             "error: bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
         );
     }
+    let project_local_inputs = local_inputs::recognize(&root_dir)?;
     let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
     if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
         println!("Recovered an interrupted Bendis update");
@@ -492,9 +487,9 @@ pub fn run(hard: bool) -> Result<()> {
     let mut transaction = TrackedConfigurationTransaction::begin(&root_dir, &bendis_dir)?;
 
     // Step 1: Synchronize ignored local dependencies and create a disposable candidate.
-    println!("  Syncing hw/ and target/ directories to bendis_workspace/...");
-    config::copy_root_dirs_to_bendis_workspace()?;
-    let candidate = CandidateState::create(&root_dir, &bendis_dir)?;
+    println!("  Syncing project-local inputs to bendis_workspace/...");
+    sync_project_local_inputs(&root_dir, &bendis_dir, &project_local_inputs)?;
+    let candidate = CandidateState::create(&root_dir, &bendis_dir, &project_local_inputs)?;
     verify_bender_configuration(&candidate.workspace, &git_gate)?;
 
     // Step 2: Resolve and convert entirely inside the candidate root.
@@ -628,6 +623,48 @@ pub fn run(hard: bool) -> Result<()> {
     println!("Done");
 
     Ok(())
+}
+
+fn sync_project_local_inputs(root: &Path, workspace: &Path, inputs: &[LocalInput]) -> Result<()> {
+    for input in inputs {
+        let destination = workspace.join(&input.path);
+        if destination.exists() {
+            match input.kind {
+                LocalInputKind::File => fs::remove_file(&destination),
+                LocalInputKind::Directory => fs::remove_dir_all(&destination),
+            }
+            .with_context(|| format!("Failed to replace Workspace Input Mirror {}", input.path))?;
+        }
+        copy_project_local_input(root, workspace, input)?;
+    }
+    Ok(())
+}
+
+fn copy_project_local_input(
+    root: &Path,
+    destination_root: &Path,
+    input: &LocalInput,
+) -> Result<()> {
+    let source = root.join(&input.path);
+    let destination = destination_root.join(&input.path);
+    match input.kind {
+        LocalInputKind::Directory => config::copy_dir_recursive(&source, &destination),
+        LocalInputKind::File => {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+            }
+            fs::copy(&source, &destination)
+                .map(|_| ())
+                .with_context(|| {
+                    format!(
+                        "Failed to copy project-local input {} to {}",
+                        source.display(),
+                        destination.display()
+                    )
+                })
+        }
+    }
 }
 
 fn verify_bender_version() -> Result<()> {
