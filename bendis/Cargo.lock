@@ -164,11 +164,13 @@ dependencies = [
  "colored",
  "dirs 5.0.1",
  "fs2",
+ "glob",
  "serde",
  "serde_json",
  "serde_yaml",
  "serde_yaml_ng",
  "sha2",
+ "subst",
  "toml",
 ]
 
