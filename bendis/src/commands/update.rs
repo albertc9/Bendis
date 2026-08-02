@@ -465,6 +465,10 @@ pub fn run(hard: bool) -> Result<()> {
         );
     }
     let project_local_inputs = local_inputs::recognize(&root_dir)?;
+    println!(
+        "Project-local inputs: {}",
+        project_local_input_summary(&project_local_inputs)
+    );
     let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
     if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
         println!("Recovered an interrupted Bendis update");
@@ -590,9 +594,13 @@ pub fn run(hard: bool) -> Result<()> {
     }
 
     if hard {
+        let project_local_input_paths: Vec<_> = project_local_inputs
+            .iter()
+            .map(|input| input.path.clone())
+            .collect();
         let normal_config = ActiveConfigSnapshot::capture(&root_dir)?;
         println!("Preparing AegisRTL workspace...");
-        let result = match hardening::run(&root_dir, &git_gate) {
+        let result = match hardening::run(&root_dir, &git_gate, &project_local_input_paths) {
             Ok(result) => result,
             Err(error) => {
                 if let Err(restore_error) = normal_config.restore(&root_dir) {
@@ -638,6 +646,20 @@ fn sync_project_local_inputs(root: &Path, workspace: &Path, inputs: &[LocalInput
         copy_project_local_input(root, workspace, input)?;
     }
     Ok(())
+}
+
+fn project_local_input_summary(inputs: &[LocalInput]) -> String {
+    if inputs.is_empty() {
+        return "(none)".to_string();
+    }
+    inputs
+        .iter()
+        .map(|input| match input.kind {
+            LocalInputKind::Directory => format!("{}/", input.path),
+            LocalInputKind::File => input.path.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn copy_project_local_input(

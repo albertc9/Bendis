@@ -1546,7 +1546,13 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         install_source_policy(&fixture);
         write(
             project.join("bendis_workspace/Bender.yml"),
-            "package:\n  name: root\nsources:\n  - rtl/includes/core.sv\n",
+            concat!(
+                "package:\n",
+                "  name: root\n",
+                "sources:\n",
+                "  - rtl/includes/core.sv\n",
+                "  - wrap/top.sv\n"
+            ),
         );
         write(
             project.join("bendis_workspace/.bender.yml"),
@@ -1556,9 +1562,11 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             project.join("rtl/includes/core.sv"),
             "module core; endmodule\n",
         );
+        write(project.join("wrap/top.sv"), "module top; endmodule\n");
         install_local_source_checking_bender(&fixture);
 
         let output = fixture.run_bendis(&["update"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
 
         assert!(
             output.status.success(),
@@ -1568,6 +1576,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert_eq!(
             fs::read_to_string(project.join("bendis_workspace/rtl/includes/core.sv")).unwrap(),
             "module core; endmodule\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/wrap/top.sv")).unwrap(),
+            "module top; endmodule\n"
+        );
+        assert!(
+            stdout.contains("Project-local inputs: rtl/, wrap/"),
+            "missing deterministic input summary: {stdout}"
         );
         assert!(!project.join("bendis_workspace/hw").exists());
         assert!(!project.join("bendis_workspace/target").exists());
@@ -2127,7 +2143,13 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         let fixture = Fixture::new("hard-rollback");
         let project = fixture.project();
         install_source_policy(&fixture);
-        let normal_bender = "package:\n  name: root\nsources:\n  - hw/core.sv\n";
+        let normal_bender = concat!(
+            "package:\n",
+            "  name: root\n",
+            "sources:\n",
+            "  - rtl/core.sv\n",
+            "  - target/fpga/kcu105/tcl/run.tcl\n"
+        );
         let normal_overrides = "overrides: {}\n";
         let normal_lock = "packages: {}\n";
         write(project.join("bendis_workspace/Bender.yml"), normal_bender);
@@ -2135,7 +2157,7 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             project.join("bendis_workspace/.bender.yml"),
             normal_overrides,
         );
-        write(project.join("hw/core.sv"), "module core; endmodule\n");
+        write(project.join("rtl/core.sv"), "module core; endmodule\n");
         write(
             project.join("target/fpga/kcu105/tcl/run.tcl"),
             "set FPGA_RTL rtl\nset FPGA_IPS ips\nset CONSTRS constraints\n",
@@ -2196,13 +2218,19 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         let fixture = Fixture::new("non-candidate-change");
         let project = fixture.project();
         install_source_policy(&fixture);
-        let normal_bender = "package:\n  name: root\nsources:\n  - hw/core.sv\n";
+        let normal_bender = concat!(
+            "package:\n",
+            "  name: root\n",
+            "sources:\n",
+            "  - rtl/core.sv\n",
+            "  - target/fpga/kcu105/tcl/run.tcl\n"
+        );
         write(project.join("bendis_workspace/Bender.yml"), normal_bender);
         write(
             project.join("bendis_workspace/.bender.yml"),
             "overrides: {}\n",
         );
-        write(project.join("hw/core.sv"), "module core; endmodule\n");
+        write(project.join("rtl/core.sv"), "module core; endmodule\n");
         write(
             project.join("target/fpga/kcu105/tcl/run.tcl"),
             "set FPGA_RTL rtl\nset FPGA_IPS ips\nset CONSTRS constraints\n",
@@ -2225,6 +2253,10 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         assert_eq!(
             fs::read_to_string(project.join("Bender.yml")).unwrap(),
             normal_bender
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.base.join("aegisrtl/rtl/core.sv")).unwrap(),
+            "module core; endmodule\n"
         );
         assert!(fixture
             .base
