@@ -2797,8 +2797,19 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
 
         install_failing_candidate_bender(&fixture);
         let recovery = fixture.run_bendis(&["update"]);
+        let recovery_stdout = String::from_utf8_lossy(&recovery.stdout);
 
         assert!(!recovery.status.success());
+        assert!(
+            recovery_stdout.contains("Recovered files from an interrupted update\n"),
+            "unexpected recovery output: {recovery_stdout}"
+        );
+        assert!(
+            recovery_stdout.contains("Removed 1 incomplete update workspace\n"),
+            "unexpected recovery output: {recovery_stdout}"
+        );
+        assert!(!recovery_stdout.contains("transaction"));
+        assert!(!recovery_stdout.contains("candidate"));
         assert_eq!(
             fs::read_to_string(project.join("Bender.yml")).unwrap(),
             root_bender
@@ -2884,8 +2895,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         install_failing_candidate_bender(&fixture);
 
         let output = fixture.run_bendis(&["update"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
 
         assert!(!output.status.success());
+        assert!(
+            stdout.contains("Completed cleanup from a previous update\n"),
+            "unexpected recovery output: {stdout}"
+        );
+        assert!(!stdout.contains("transaction"));
         assert_eq!(
             fs::read_to_string(project.join("Bender.yml")).unwrap(),
             committed_bender

@@ -1001,22 +1001,22 @@ pub fn run(hard: bool) -> Result<()> {
     );
     let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
     if finish_committed_transaction(&bendis_dir)? {
-        println!("Finished cleanup for a committed Bendis update");
+        println!("Completed cleanup from a previous update");
     }
     if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
-        println!("Recovered an interrupted Bendis update");
+        println!("Recovered files from an interrupted update");
     }
     if recover_interrupted_mirror_transaction(&bendis_dir)? {
-        println!("Recovered interrupted Workspace Input Mirror state");
+        println!("Recovered local input files from an interrupted update");
     }
     if cleanup_transaction_commit_marker_staging(&bendis_dir)? {
-        println!("Removed stale Bendis transaction commit staging");
+        println!("Removed incomplete update state");
     }
     let removed_candidates = cleanup_stale_candidates(&bendis_dir)?;
     if removed_candidates == 1 {
-        println!("Removed 1 stale dependency candidate");
+        println!("Removed 1 incomplete update workspace");
     } else if removed_candidates > 1 {
-        println!("Removed {removed_candidates} stale dependency candidates");
+        println!("Removed {removed_candidates} incomplete update workspaces");
     }
     let source_policy_path = bendis_dir.join("source-policy.toml");
     if !source_policy_path.is_file() {
