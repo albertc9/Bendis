@@ -914,6 +914,24 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn init_reports_a_concise_success_summary() {
+        let fixture = Fixture::new("init-concise-output");
+        fs::create_dir_all(fixture.project()).unwrap();
+
+        let output = fixture.run_bendis(&["init"]);
+
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            concat!(
+                "Initialized bendis_workspace/\n",
+                "Next: edit bendis_workspace/Bender.yml, then run `bendis update`.\n"
+            )
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
     fn noninteractive_init_refuses_to_reinitialize_an_existing_workspace() {
         let fixture = Fixture::new("init-existing-noninteractive");
         let project = fixture.project();
