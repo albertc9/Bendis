@@ -135,20 +135,24 @@ pub fn run(json: bool) -> Result<()> {
         &[manifest_snapshot, config_snapshot],
     )?;
 
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
+    let mut rendered = Vec::new();
     if json {
         let output = LocalInputsOutput {
             schema_version: 1,
             active_for_update: false,
             inputs,
         };
-        serde_json::to_writer_pretty(&mut stdout, &output)
+        serde_json::to_writer_pretty(&mut rendered, &output)
             .context("Failed to write local-inputs JSON output")?;
-        writeln!(stdout).context("Failed to finish local-inputs JSON output")?;
+        writeln!(rendered).context("Failed to finish local-inputs JSON output")?;
     } else {
-        write_human_output(&mut stdout, &inputs)?;
+        write_human_output(&mut rendered, &inputs)?;
     }
+    let stdout = io::stdout();
+    stdout
+        .lock()
+        .write_all(&rendered)
+        .context("Failed to publish local-inputs output")?;
     Ok(())
 }
 
@@ -555,6 +559,12 @@ fn add_resolved_input(
             );
         }
     }
+    let serialized_top = portable_path(Path::new(first))?;
+    let serialized_resolved = portable_path(relative)?;
+    if let Some(input) = inputs.get_mut(&serialized_top) {
+        add_input_origins(input, resolved_path, &serialized_resolved, raw_origins);
+        return Ok(());
+    }
     let top_path = lexical_root.join(first);
     let canonical_top = fs::canonicalize(&top_path).with_context(|| {
         format!(
@@ -585,14 +595,22 @@ fn add_resolved_input(
     } else {
         LocalInputKind::File
     };
-    let serialized_top = portable_path(Path::new(first))?;
-    let serialized_resolved = portable_path(relative)?;
-
-    let input = inputs.entry(serialized_top.clone()).or_insert(LocalInput {
-        path: serialized_top,
+    let mut input = LocalInput {
+        path: serialized_top.clone(),
         kind,
         origins: Vec::new(),
-    });
+    };
+    add_input_origins(&mut input, resolved_path, &serialized_resolved, raw_origins);
+    inputs.insert(serialized_top, input);
+    Ok(())
+}
+
+fn add_input_origins(
+    input: &mut LocalInput,
+    resolved_path: &Path,
+    serialized_resolved: &str,
+    raw_origins: &[RawOrigin],
+) {
     let mut matched = false;
     for origin in raw_origins
         .iter()
@@ -610,17 +628,16 @@ fn add_resolved_input(
     }
     if !matched {
         let origin = InputOrigin::BenderResolved {
-            resolved_path: serialized_resolved,
+            resolved_path: serialized_resolved.to_string(),
         };
         if !input.origins.contains(&origin) {
             input.origins.push(origin);
         }
         eprintln!(
             "warning: could not associate Bender-resolved input {} with an exact configuration expression",
-            relative.display()
+            serialized_resolved
         );
     }
-    Ok(())
 }
 
 fn validate_input_tree(
