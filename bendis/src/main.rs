@@ -29,7 +29,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Initialize bendis project structure
-    Init,
+    Init {
+        /// Replace an existing bendis_workspace without an interactive prompt
+        #[arg(long)]
+        force: bool,
+    },
     /// Update dependencies with URL conversion
     Update {
         /// Prepare and activate RTL through AegisRTL after updating dependencies
@@ -84,8 +88,8 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(Commands::Init) => {
-            commands::init::run()?;
+        Some(Commands::Init { force }) => {
+            commands::init::run(force)?;
         }
         Some(Commands::Update { hard }) => {
             commands::update::run(hard)?;
