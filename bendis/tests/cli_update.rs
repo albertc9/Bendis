@@ -988,6 +988,28 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn init_reports_a_crash_left_backup_without_deleting_it() {
+        let fixture = Fixture::new("init-crash-backup");
+        let project = fixture.project();
+        let backup = project.join("bendis_workspace.bendis-backup-123-456");
+        write(backup.join("recover.txt"), "recover me\n");
+
+        let output = fixture.run_bendis(&["init", "--force"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("unfinished Bendis init backup found"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(backup.join("recover.txt")).unwrap(),
+            "recover me\n"
+        );
+        assert!(!project.join("bendis_workspace").exists());
+    }
+
+    #[test]
     fn release_reports_version_0_6_2() {
         let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
             .arg("--version")
@@ -1892,6 +1914,115 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn update_rejects_malformed_managed_ignore_blocks_before_mutation() {
+        for (label, content) in [
+            ("partial", "# BEGIN BENDIS MANAGED INPUTS\n/.bender/\n"),
+            (
+                "reversed",
+                "# END BENDIS MANAGED INPUTS\n# BEGIN BENDIS MANAGED INPUTS\n",
+            ),
+            (
+                "duplicate",
+                concat!(
+                    "# BEGIN BENDIS MANAGED INPUTS\n",
+                    "# END BENDIS MANAGED INPUTS\n",
+                    "# BEGIN BENDIS MANAGED INPUTS\n",
+                    "# END BENDIS MANAGED INPUTS\n"
+                ),
+            ),
+        ] {
+            let fixture = Fixture::new(label);
+            let project = fixture.project();
+            install_source_policy(&fixture);
+            write(
+                project.join("bendis_workspace/Bender.yml"),
+                "package:\n  name: root\n",
+            );
+            write(
+                project.join("bendis_workspace/.bender.yml"),
+                "overrides: {}\n",
+            );
+            write(project.join("bendis_workspace/.gitignore"), content);
+            install_recording_bender(&fixture);
+
+            let output = fixture.run_bendis(&["update"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert!(!output.status.success(), "{label} block was accepted");
+            assert!(
+                stderr.contains("malformed Bendis managed block"),
+                "unexpected {label} error: {stderr}"
+            );
+            assert_eq!(
+                fs::read_to_string(project.join("bendis_workspace/.gitignore")).unwrap(),
+                content
+            );
+            assert!(!project.join("bender-invoked").exists());
+            assert!(!project.join("bendis_workspace/.bendis").exists());
+        }
+    }
+
+    #[test]
+    fn empty_input_update_removes_legacy_defaults_and_keeps_the_managed_block() {
+        let fixture = Fixture::new("empty-active-input-set");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(
+            project.join("bendis_workspace/.gitignore"),
+            concat!(
+                "# BEGIN BENDIS MANAGED INPUTS\n",
+                "/.bender/\n",
+                "/.bendis/\n",
+                "/hw/\n",
+                "/target/\n",
+                "# END BENDIS MANAGED INPUTS\n"
+            ),
+        );
+        write(project.join("bendis_workspace/hw/stale"), "old\n");
+        write(project.join("bendis_workspace/target/stale"), "old\n");
+        write(
+            fixture.base.join("config/bendis/config.toml"),
+            concat!(
+                "silent_mode = 1\n",
+                "storage_saving_mode = 0\n",
+                "gitignore_check = 0\n",
+                "first_run = 0\n",
+                "version = \"0.6.2\"\n"
+            ),
+        );
+        install_fake_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("Project-local inputs: (none)"));
+        assert!(!project.join("bendis_workspace/hw").exists());
+        assert!(!project.join("bendis_workspace/target").exists());
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/.gitignore")).unwrap(),
+            concat!(
+                "# BEGIN BENDIS MANAGED INPUTS\n",
+                "/.bender/\n",
+                "/.bendis/\n",
+                "# END BENDIS MANAGED INPUTS\n"
+            )
+        );
+    }
+
+    #[test]
     fn update_removes_only_previously_owned_stale_mirrors() {
         let fixture = Fixture::new("stale-owned-mirror");
         let project = fixture.project();
@@ -2623,6 +2754,72 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn next_update_finishes_a_committed_transaction_without_rolling_it_back() {
+        let fixture = Fixture::new("committed-transaction-recovery");
+        let project = fixture.project();
+        let committed_bender = "package:\n  name: committed-root\n";
+        let committed_mirror = "committed mirror\n";
+        install_source_policy(&fixture);
+        write(project.join("Bender.yml"), committed_bender);
+        write(project.join(".bender.yml"), "overrides: {}\n");
+        write(project.join("Bender.lock"), "packages: {}\n");
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: candidate-root\nsources:\n  - rtl/core.sv\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        write(
+            project.join("bendis_workspace/Bender.lock"),
+            "packages: {}\n",
+        );
+        write(project.join("rtl/core.sv"), "project input\n");
+        write(
+            project.join("bendis_workspace/rtl/core.sv"),
+            committed_mirror,
+        );
+
+        let state = project.join("bendis_workspace/.bendis");
+        write(
+            state.join("transaction.json"),
+            "{\"files\":[{\"path\":\"Bender.yml\",\"existed\":true,\"backup\":\"0.backup\"}]}\n",
+        );
+        write(
+            state.join("transaction-backups/0.backup"),
+            "package:\n  name: rolled-back-root\n",
+        );
+        write(
+            state.join("mirror-transaction.json"),
+            "{\n  \"staging\": \"mirror-stage-123-456\",\n  \"backup\": \"mirror-backup-123-456\",\n  \"entries\": [{\"path\": \"rtl\", \"had_previous\": true, \"activate_new\": true}]\n}\n",
+        );
+        write(
+            state.join("mirror-backup-123-456/rtl/core.sv"),
+            "rolled-back mirror\n",
+        );
+        fs::create_dir_all(state.join("mirror-stage-123-456")).unwrap();
+        write(state.join("transaction-committed"), "\n");
+        install_failing_candidate_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(!output.status.success());
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.yml")).unwrap(),
+            committed_bender
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("bendis_workspace/rtl/core.sv")).unwrap(),
+            committed_mirror
+        );
+        assert!(!state.join("transaction-committed").exists());
+        assert!(!state.join("transaction-backups").exists());
+        assert!(!state.join("mirror-backup-123-456").exists());
+        assert!(!state.join("mirror-stage-123-456").exists());
+    }
+
+    #[test]
     fn update_does_not_overwrite_a_tracked_input_changed_during_resolution() {
         let fixture = Fixture::new("tracked-input-change");
         let project = fixture.project();
@@ -2743,6 +2940,44 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             fs::read_to_string(project.join("Bender.lock")).unwrap(),
             normal_lock
         );
+    }
+
+    #[test]
+    fn hard_update_is_rejected_outside_heris_soc_before_mutation() {
+        let fixture = Fixture::new("hard-non-heris");
+        let project = fixture.base.join("other-project");
+        write(
+            project.join("bendis_workspace/source-policy.toml"),
+            "version = 1\n",
+        );
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: other_project\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_recording_bender(&fixture);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
+            .args(["update", "--hard"])
+            .current_dir(&project)
+            .env("PATH", fixture_path(&fixture))
+            .env("HOME", fixture.base.join("home"))
+            .env("XDG_CONFIG_HOME", fixture.base.join("config"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("bendis update --hard is supported only in heris-soc"),
+            "unexpected error: {stderr}"
+        );
+        assert!(!project.join("bender-invoked").exists());
+        assert!(!project.join("bendis_workspace/.bendis").exists());
+        assert!(!project.join("Bender.yml").exists());
     }
 
     #[test]

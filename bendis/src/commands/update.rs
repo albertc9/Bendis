@@ -33,6 +33,7 @@ const TRACKED_TRANSACTION_PATHS: &[&str] = &[
 ];
 const MANAGED_IGNORE_BEGIN: &str = "# BEGIN BENDIS MANAGED INPUTS";
 const MANAGED_IGNORE_END: &str = "# END BENDIS MANAGED INPUTS";
+const TRANSACTION_COMMIT_MARKER: &str = "transaction-committed";
 
 #[derive(Default)]
 struct ConflictCleanupResult {
@@ -274,9 +275,14 @@ impl TrackedConfigurationTransaction {
         })
     }
 
-    fn commit(&mut self) -> Result<()> {
-        fs::remove_file(&self.journal_path).context("Failed to commit transaction journal")?;
+    fn accept_commit(&mut self) {
         self.committed = true;
+    }
+
+    fn cleanup_committed(&self) -> Result<()> {
+        if self.journal_path.exists() {
+            fs::remove_file(&self.journal_path).context("Failed to commit transaction journal")?;
+        }
         if self.backup_dir.exists() {
             fs::remove_dir_all(&self.backup_dir)
                 .context("Failed to remove committed transaction backups")?;
@@ -588,8 +594,11 @@ impl WorkspaceMirrorTransaction {
         }
     }
 
-    fn commit(mut self) -> Result<()> {
+    fn accept_commit(&mut self) {
         self.committed = true;
+    }
+
+    fn cleanup_committed(&self) -> Result<()> {
         if self.journal.exists() {
             fs::remove_file(&self.journal)
                 .context("Failed to commit Workspace Input Mirror journal")?;
@@ -642,6 +651,92 @@ fn write_mirror_journal(path: &Path, journal: &MirrorJournal) -> Result<()> {
     fs::write(&temporary, bytes).context("Failed to stage Workspace Input Mirror journal")?;
     fs::rename(&temporary, path).context("Failed to activate Workspace Input Mirror journal")?;
     Ok(())
+}
+
+fn activate_transaction_commit_marker(workspace: &Path) -> Result<()> {
+    let state_dir = workspace.join(".bendis");
+    let marker = state_dir.join(TRANSACTION_COMMIT_MARKER);
+    let temporary = state_dir.join(format!("{TRANSACTION_COMMIT_MARKER}.tmp"));
+    remove_owned_state_file(&temporary, "transaction commit marker staging")?;
+    fs::write(&temporary, b"committed\n")
+        .context("Failed to stage Bendis transaction commit marker")?;
+    fs::rename(&temporary, &marker).context("Failed to commit Bendis transaction")?;
+    Ok(())
+}
+
+fn finish_committed_transaction(workspace: &Path) -> Result<bool> {
+    let state_dir = workspace.join(".bendis");
+    let marker = state_dir.join(TRANSACTION_COMMIT_MARKER);
+    if !path_exists_without_following(&marker)? {
+        return Ok(false);
+    }
+    validate_owned_state_file(&marker, "transaction commit marker")?;
+
+    for (name, label) in [
+        ("transaction.json", "transaction journal"),
+        ("transaction.json.tmp", "transaction journal staging"),
+        ("mirror-transaction.json", "Workspace Input Mirror journal"),
+        (
+            "mirror-transaction.json.tmp",
+            "Workspace Input Mirror journal staging",
+        ),
+    ] {
+        remove_owned_state_file(&state_dir.join(name), label)?;
+    }
+    remove_owned_state_directory(
+        &state_dir.join("transaction-backups"),
+        "transaction backups",
+    )?;
+    cleanup_stale_mirror_state(&state_dir)?;
+    fs::remove_file(&marker).context("Failed to finish committed Bendis transaction")?;
+    Ok(true)
+}
+
+fn cleanup_transaction_commit_marker_staging(workspace: &Path) -> Result<bool> {
+    let path = workspace
+        .join(".bendis")
+        .join(format!("{TRANSACTION_COMMIT_MARKER}.tmp"));
+    if !path_exists_without_following(&path)? {
+        return Ok(false);
+    }
+    remove_owned_state_file(&path, "transaction commit marker staging")?;
+    Ok(true)
+}
+
+fn validate_owned_state_file(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {label}: {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "workspace-owned {label} is not an ordinary file: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn remove_owned_state_file(path: &Path, label: &str) -> Result<()> {
+    if !path_exists_without_following(path)? {
+        return Ok(());
+    }
+    validate_owned_state_file(path, label)?;
+    fs::remove_file(path).with_context(|| format!("Failed to remove {label}: {}", path.display()))
+}
+
+fn remove_owned_state_directory(path: &Path, label: &str) -> Result<()> {
+    if !path_exists_without_following(path)? {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {label}: {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!(
+            "workspace-owned {label} is not a real directory: {}",
+            path.display()
+        );
+    }
+    fs::remove_dir_all(path)
+        .with_context(|| format!("Failed to remove {label}: {}", path.display()))
 }
 
 fn recover_interrupted_mirror_transaction(workspace: &Path) -> Result<bool> {
@@ -854,6 +949,12 @@ impl Drop for CandidateState {
 
 pub fn run(hard: bool) -> Result<()> {
     verify_bender_version()?;
+    if hard {
+        let current = std::env::current_dir().context("Failed to resolve the project root")?;
+        if current.file_name().and_then(|name| name.to_str()) != Some("heris-soc") {
+            bail!("bendis update --hard is supported only in heris-soc");
+        }
+    }
 
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
@@ -894,11 +995,17 @@ pub fn run(hard: bool) -> Result<()> {
         project_local_input_summary(&project_local_inputs)
     );
     let _project_lock = ProjectUpdateLock::acquire(&bendis_dir)?;
+    if finish_committed_transaction(&bendis_dir)? {
+        println!("Finished cleanup for a committed Bendis update");
+    }
     if TrackedConfigurationTransaction::recover(&root_dir, &bendis_dir)? {
         println!("Recovered an interrupted Bendis update");
     }
     if recover_interrupted_mirror_transaction(&bendis_dir)? {
         println!("Recovered interrupted Workspace Input Mirror state");
+    }
+    if cleanup_transaction_commit_marker_staging(&bendis_dir)? {
+        println!("Removed stale Bendis transaction commit staging");
     }
     let removed_candidates = cleanup_stale_candidates(&bendis_dir)?;
     if removed_candidates == 1 {
@@ -997,8 +1104,13 @@ pub fn run(hard: bool) -> Result<()> {
     println!("  Cleaning up cache...");
     cleanup_bendis_workspace_bender_dir(&bendis_dir, cfg.storage_saving_mode == 1)?;
     verify_completion(&root_dir)?;
-    transaction.commit()?;
-    mirror_transaction.commit()?;
+    activate_transaction_commit_marker(&bendis_dir)?;
+    transaction.accept_commit();
+    mirror_transaction.accept_commit();
+    transaction.cleanup_committed()?;
+    mirror_transaction.cleanup_committed()?;
+    fs::remove_file(bendis_dir.join(".bendis").join(TRANSACTION_COMMIT_MARKER))
+        .context("Failed to finish committed Bendis transaction")?;
     drop(candidate);
     println!(
         "Source policy: {} IHEP, {} GitHub exception, {} outside scope",
