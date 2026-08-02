@@ -69,21 +69,48 @@ struct RawOrigin {
     expression: String,
 }
 
+#[derive(PartialEq, Eq)]
+struct PathIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    canonical_path: PathBuf,
+    #[cfg(not(unix))]
+    length: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+struct FileSnapshot {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    identity: Option<PathIdentity>,
+}
+
 pub fn run(json: bool) -> Result<()> {
     BENDER_DIAGNOSTICS.call_once(|| Diagnostics::init(HashSet::new()));
 
     let project_root = Path::new(".");
     validate_authoritative_workspace(project_root)?;
+    let workspace_path = project_root.join("bendis_workspace");
+    let workspace_identity = path_identity(&workspace_path)?;
     let manifest_path = project_root.join("bendis_workspace/Bender.yml");
-    let manifest_bytes = fs::read(&manifest_path)
-        .with_context(|| "Bendis is not configured: cannot read bendis_workspace/Bender.yml")?;
+    let manifest_snapshot = capture_file_snapshot(&manifest_path, true)?;
+    let manifest_bytes = manifest_snapshot
+        .bytes
+        .as_deref()
+        .expect("required manifest snapshot should contain bytes");
     if manifest_bytes.iter().all(u8::is_ascii_whitespace) {
         bail!("Bendis is not configured: bendis_workspace/Bender.yml is blank");
     }
 
-    let raw_manifest: Value = serde_yaml_ng::from_slice(&manifest_bytes)
+    let raw_manifest: Value = serde_yaml_ng::from_slice(manifest_bytes)
         .with_context(|| "Invalid authoritative bendis_workspace/Bender.yml")?;
-    let partial: PartialManifest = serde_yaml_ng::from_slice(&manifest_bytes)
+    let partial: PartialManifest = serde_yaml_ng::from_slice(manifest_bytes)
         .with_context(|| "Invalid authoritative bendis_workspace/Bender.yml")?;
     let manifest = partial
         .prefix_paths(project_root)
@@ -91,27 +118,149 @@ pub fn run(json: bool) -> Result<()> {
         .validate(&ValidationContext::default())
         .map_err(|error| anyhow!("Invalid authoritative bendis_workspace/Bender.yml: {error:?}"))?;
 
-    let (config, raw_config) = read_authoritative_config(project_root)?;
+    let config_snapshot =
+        capture_file_snapshot(&project_root.join("bendis_workspace/.bender.yml"), false)?;
+    let (config, raw_config) = read_authoritative_config(
+        project_root,
+        config_snapshot.bytes.as_deref().unwrap_or_default(),
+    )?;
 
     let mut raw_origins = manifest_origins(&raw_manifest, project_root);
     raw_origins.extend(config_origins(&raw_config, project_root));
     let inputs = recognized_inputs(&manifest, &config, project_root, &raw_origins)?;
 
-    if !json {
-        bail!("human-readable local-inputs output is not implemented yet");
-    }
+    verify_authoritative_snapshot(
+        &workspace_path,
+        &workspace_identity,
+        &[manifest_snapshot, config_snapshot],
+    )?;
 
-    let output = LocalInputsOutput {
-        schema_version: 1,
-        active_for_update: false,
-        inputs,
-    };
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
-    serde_json::to_writer_pretty(&mut stdout, &output)
-        .context("Failed to write local-inputs JSON output")?;
-    writeln!(stdout).context("Failed to finish local-inputs JSON output")?;
+    if json {
+        let output = LocalInputsOutput {
+            schema_version: 1,
+            active_for_update: false,
+            inputs,
+        };
+        serde_json::to_writer_pretty(&mut stdout, &output)
+            .context("Failed to write local-inputs JSON output")?;
+        writeln!(stdout).context("Failed to finish local-inputs JSON output")?;
+    } else {
+        write_human_output(&mut stdout, &inputs)?;
+    }
     Ok(())
+}
+
+fn write_human_output(writer: &mut impl Write, inputs: &[LocalInput]) -> Result<()> {
+    writeln!(
+        writer,
+        "Project-local inputs (preview only; inactive for update):"
+    )
+    .context("Failed to write local-inputs output")?;
+    if inputs.is_empty() {
+        writeln!(writer, "  (none)").context("Failed to finish local-inputs output")?;
+        return Ok(());
+    }
+    for input in inputs {
+        match input.kind {
+            LocalInputKind::Directory => writeln!(writer, "directory  {}/", input.path),
+            LocalInputKind::File => writeln!(writer, "file       {}", input.path),
+        }
+        .context("Failed to write local-inputs entry")?;
+        for origin in &input.origins {
+            match origin {
+                InputOrigin::Config {
+                    config_file,
+                    field,
+                    expression,
+                } => writeln!(writer, "  config  {config_file}:{field} = {expression}"),
+                InputOrigin::BenderResolved { resolved_path } => {
+                    writeln!(writer, "  bender-resolved  {resolved_path}")
+                }
+            }
+            .context("Failed to write local-inputs origin")?;
+        }
+    }
+    Ok(())
+}
+
+fn capture_file_snapshot(path: &Path, required: bool) -> Result<FileSnapshot> {
+    let initial_identity = match path_identity(path) {
+        Ok(identity) => Some(identity),
+        Err(error)
+            if !required
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(initial_identity) = initial_identity else {
+        return Ok(FileSnapshot {
+            path: path.to_path_buf(),
+            bytes: None,
+            identity: None,
+        });
+    };
+    let bytes = fs::read(path)
+        .with_context(|| format!("Failed to read authoritative file {}", path.display()))?;
+    let final_identity = path_identity(path)?;
+    if initial_identity != final_identity {
+        bail!("Authoritative configuration changed during recognition; retry the command");
+    }
+    Ok(FileSnapshot {
+        path: path.to_path_buf(),
+        bytes: Some(bytes),
+        identity: Some(final_identity),
+    })
+}
+
+fn verify_authoritative_snapshot(
+    workspace_path: &Path,
+    workspace_identity: &PathIdentity,
+    files: &[FileSnapshot],
+) -> Result<()> {
+    if path_identity(workspace_path).ok().as_ref() != Some(workspace_identity) {
+        bail!("Authoritative configuration changed during recognition; retry the command");
+    }
+    for snapshot in files {
+        let current_identity = path_identity(&snapshot.path).ok();
+        if current_identity.as_ref() != snapshot.identity.as_ref() {
+            bail!("Authoritative configuration changed during recognition; retry the command");
+        }
+        let current_bytes = match &snapshot.bytes {
+            Some(_) => fs::read(&snapshot.path).ok(),
+            None => None,
+        };
+        if current_bytes.as_ref() != snapshot.bytes.as_ref() {
+            bail!("Authoritative configuration changed during recognition; retry the command");
+        }
+    }
+    Ok(())
+}
+
+fn path_identity(path: &Path) -> Result<PathIdentity> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(PathIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathIdentity {
+            canonical_path: fs::canonicalize(path)?,
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+        })
+    }
 }
 
 fn validate_authoritative_workspace(project_root: &Path) -> Result<()> {
@@ -169,24 +318,14 @@ fn validate_authoritative_file(path: &Path, required: bool) -> Result<()> {
     Ok(())
 }
 
-fn read_authoritative_config(project_root: &Path) -> Result<(Config, Value)> {
-    let config_path = project_root.join("bendis_workspace/.bender.yml");
-    let bytes = match fs::read(&config_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                "Failed to read optional authoritative bendis_workspace/.bender.yml"
-            });
-        }
-    };
+fn read_authoritative_config(project_root: &Path, bytes: &[u8]) -> Result<(Config, Value)> {
     let (partial, raw) = if bytes.iter().all(u8::is_ascii_whitespace) {
         (PartialConfig::new(), Value::Null)
     } else {
         (
-            serde_yaml_ng::from_slice(&bytes)
+            serde_yaml_ng::from_slice(bytes)
                 .with_context(|| "Invalid authoritative bendis_workspace/.bender.yml")?,
-            serde_yaml_ng::from_slice(&bytes)
+            serde_yaml_ng::from_slice(bytes)
                 .with_context(|| "Invalid authoritative bendis_workspace/.bender.yml")?,
         )
     };
@@ -222,9 +361,9 @@ fn recognized_inputs(
     project_root: &Path,
     raw_origins: &[RawOrigin],
 ) -> Result<Vec<LocalInput>> {
-    for origin in raw_origins
+    if let Some(origin) = raw_origins
         .iter()
-        .filter(|origin| origin.resolved_path.is_absolute())
+        .find(|origin| origin.resolved_path.is_absolute())
     {
         bail!(
             "Absolute project input is not supported: {} field {} contains {}",
@@ -232,6 +371,17 @@ fn recognized_inputs(
             origin.field,
             origin.expression
         );
+    }
+    for origin in raw_origins {
+        if let Some(path) = origin.related_paths.iter().find(|path| path.is_absolute()) {
+            bail!(
+                "Absolute project input is not supported: {} field {} resolves {} from {}",
+                origin.config_file,
+                origin.field,
+                path.display(),
+                origin.expression
+            );
+        }
     }
     let mut inputs = BTreeMap::new();
     if let Some(sources) = &manifest.sources {
@@ -368,6 +518,21 @@ fn add_resolved_input(
             origin_description(raw_origins, resolved_path)
         )
     })?;
+    if let Some(metadata_name) = relative.components().find_map(|component| match component {
+        Component::Normal(name) => name.to_str().filter(|name| {
+            [".git", ".bender", ".bendis"]
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        }),
+        _ => None,
+    }) {
+        bail!(
+            "Project input {}{} explicitly targets reserved metadata entry {}",
+            relative.display(),
+            origin_description(raw_origins, resolved_path),
+            metadata_name
+        );
+    }
     let mut components = relative.components();
     let first = match components.next() {
         Some(Component::Normal(component)) => component,
@@ -536,6 +701,13 @@ fn validate_input_tree(
         })?;
     children.sort_by_key(|entry| entry.file_name());
     for child in children {
+        if child.file_name().to_str().is_some_and(|name| {
+            [".git", ".bender", ".bendis"]
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        }) {
+            continue;
+        }
         validate_input_tree(
             &child.path(),
             lexical_root,

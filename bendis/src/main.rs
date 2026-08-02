@@ -39,6 +39,9 @@ enum Commands {
     /// Edit bendis configuration file
     Config,
     /// Preview project-local inputs recognized from the authoritative Bender configuration
+    #[command(
+        long_about = "Preview project-local inputs recognized from bendis_workspace/Bender.yml and the optional bendis_workspace/.bender.yml.\n\nMachine-local Bender.local configuration is excluded, so this preview may differ from native Bender commands. The result is inactive for update until Bendis 0.6.3."
+    )]
     LocalInputs {
         /// Emit stable machine-readable JSON
         #[arg(long)]
