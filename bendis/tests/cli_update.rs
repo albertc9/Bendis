@@ -891,6 +891,22 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn update_reports_a_missing_workspace_without_a_duplicate_error_prefix() {
+        let fixture = Fixture::new("missing-workspace");
+        fs::create_dir_all(fixture.project()).unwrap();
+        install_fake_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Error: bendis_workspace directory not found\n\
+             run `bendis init` first to initialize the project\n"
+        );
+    }
+
+    #[test]
     fn init_creates_the_default_source_policy() {
         let fixture = Fixture::new("init-source-policy");
         let project = fixture.project();

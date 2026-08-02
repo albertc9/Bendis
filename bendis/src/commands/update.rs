@@ -985,7 +985,7 @@ pub fn run(hard: bool) -> Result<()> {
     // Check if bendis_workspace directory exists
     if !bendis_dir.exists() {
         bail!(
-            "error: bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
+            "bendis_workspace directory not found\nrun `bendis init` first to initialize the project"
         );
     }
     let project_local_inputs = local_inputs::recognize(&root_dir)?;
