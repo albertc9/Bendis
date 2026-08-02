@@ -28,6 +28,7 @@ A patch tool for Bender to work better in the HERIS project.
 - **IHEP Source Authority**: Resolves Pulp dependencies through IHEP SSH mirrors when they exist
 - **Recursive Enforcement**: Covers direct and transitive Bender dependencies, plugins, submodules, and Git LFS
 - **Safe Updates**: Resolves in disposable state and activates dependency files transactionally
+- **Local Input Preview**: Reports project-owned Bender inputs without changing update behavior
 - **Upstream Bender**: Uses an unmodified Bender installation
 - **Fast**: Written in Rust for optimal performance  
 
@@ -39,7 +40,8 @@ A patch tool for Bender to work better in the HERIS project.
 cargo install bendis
 ```
 
-Bendis 0.6.1 requires Bender 0.32.1 or newer and Git in `PATH`.
+Bendis 0.6.2 requires Rust 1.89 or newer to build, Bender 0.32.1 or newer,
+and Git in `PATH`.
 Git LFS 3.5.1 or newer is required only when the selected dependency graph uses
 LFS. On macOS:
 
@@ -128,6 +130,26 @@ implicit fallback and restores tracked dependency configuration. If the process
 is interrupted, the project lock is released by the operating system; the next
 `bendis update` restores any journaled tracked files before starting a new
 candidate. Incomplete ignored cache data may remain, but it is never activated.
+
+#### Preview project-local inputs
+
+Run from the project root:
+
+```bash
+bendis local-inputs
+bendis local-inputs --json
+```
+
+This read-only command validates `bendis_workspace/Bender.yml` and the optional
+`bendis_workspace/.bender.yml`, then reports the top-level project entries read
+through sources, include directories, local dependencies and overrides,
+plugins, external flists, and vendor inputs. It does not invoke a system Bender,
+access the network, create configuration, or change project or workspace state.
+
+The preview excludes machine-local `Bender.local` configuration and Bender
+output or cache destinations. In 0.6.2 it is inactive for `bendis update`, which
+continues to use the existing update behavior until 0.6.3. JSON output uses
+schema version 1 and reports `active_for_update: false`.
 
 #### Other commands
 

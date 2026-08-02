@@ -1,6 +1,6 @@
 [package]
 name = "bendis"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 authors = ["Heris Team"]
 description = "A patch tool for Bender to work better in HERIS project"
@@ -12,7 +12,7 @@ readme = "README.md"
 exclude = [".bendis/"]
 keywords = ["hardware", "bender", "dependencies", "eda", "verilog"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.70"
+rust-version = "1.89"
 
 [[bin]]
 name = "bendis"
@@ -29,6 +29,10 @@ colored = "2.1"
 sha2 = "0.10"
 dirs = "5.0"
 fs2 = "0.4"
+bender = { version = "=0.32.1", default-features = false }
+serde_yaml_ng = "=0.10.0"
+glob = "=0.3.3"
+subst = "=0.3.8"
 
 [profile.release]
 opt-level = 3

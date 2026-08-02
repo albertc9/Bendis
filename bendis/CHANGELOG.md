@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.2 - 08-01-2026
+### Added
+- Add read-only `bendis local-inputs` human output and JSON schema v1 with input origins.
+- Recognize project-local sources, include directories, local dependencies and overrides, plugins, external flists, and vendor inputs through the pinned Bender 0.32.1 parser.
+
+### Changed
+- Raise the minimum supported Rust version to 1.89.
+
+### Fixed
+- Reject absolute and escaping inputs, unsafe symlinks, unsupported file types, reserved-name collisions, and configuration changes detected during recognition.
+- Keep `Bender.local`, Bender output destinations, caches, and generated state outside the read-only preview.
+- Leave `bendis update`, initialization, hardening, mirroring, and ignore management unchanged until 0.6.3.
+
 ## 0.6.1 - 07-30-2026
 ### Fixed
 - Remove stale dependency candidates left by interrupted updates before starting the next update.
