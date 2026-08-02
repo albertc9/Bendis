@@ -572,6 +572,25 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_newer_schema_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  printf 'bender 0.33.0\n'
+  exit 0
+fi
+: > "${BENDIS_PROJECT_ROOT:-.}/bender-invoked"
+exit 91
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_blocking_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -994,8 +1013,40 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
 
         assert!(!output.status.success());
         assert!(
-            stderr.contains("Bender 0.32.1 or newer is required; found 0.32.0"),
+            stderr.contains("Bender >=0.32.1 and <0.33.0 is required; found 0.32.0"),
             "unexpected error: {stderr}"
+        );
+        assert!(!project.join("bender-invoked").exists());
+    }
+
+    #[test]
+    fn update_rejects_bender_0_33_before_workspace_mutation() {
+        let fixture = Fixture::new("newer-schema-bender");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        let stale_candidate = project.join("bendis_workspace/.bendis/candidate-123-456");
+        write(stale_candidate.join("preserve.txt"), "interrupted state\n");
+        install_newer_schema_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("Bender >=0.32.1 and <0.33.0 is required; found 0.33.0"),
+            "unexpected error: {stderr}"
+        );
+        assert!(
+            stale_candidate.join("preserve.txt").is_file(),
+            "version preflight mutated interrupted workspace state"
         );
         assert!(!project.join("bender-invoked").exists());
     }

@@ -441,6 +441,8 @@ impl Drop for CandidateState {
 }
 
 pub fn run(hard: bool) -> Result<()> {
+    verify_bender_version()?;
+
     // Check for legacy structure and offer migration
     if config::check_and_migrate_if_needed()? {
         // Migration was performed or user declined
@@ -486,7 +488,6 @@ pub fn run(hard: bool) -> Result<()> {
         );
     }
     let mut source_policy = SourcePolicy::load(&source_policy_path)?;
-    verify_bender_version()?;
     let git_gate = GitGateEnvironment::create(&root_dir, &source_policy_path, &mut source_policy)?;
     let mut transaction = TrackedConfigurationTransaction::begin(&root_dir, &bendis_dir)?;
 
@@ -645,8 +646,8 @@ fn verify_bender_version() -> Result<()> {
         .split_whitespace()
         .find_map(parse_bender_version)
         .context("failed to parse `bender --version` output")?;
-    if (major, minor, patch) < (0, 32, 1) {
-        bail!("Bender 0.32.1 or newer is required; found {major}.{minor}.{patch}");
+    if (major, minor, patch) < (0, 32, 1) || (major, minor, patch) >= (0, 33, 0) {
+        bail!("Bender >=0.32.1 and <0.33.0 is required; found {major}.{minor}.{patch}");
     }
     Ok(())
 }
