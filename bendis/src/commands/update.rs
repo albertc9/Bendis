@@ -447,6 +447,11 @@ struct MirrorJournalEntry {
     activate_new: bool,
 }
 
+#[derive(Deserialize)]
+struct CompletionLock {
+    packages: serde_yaml::Mapping,
+}
+
 struct OwnedMirror {
     path: String,
     directory: bool,
@@ -2063,6 +2068,7 @@ fn cleanup_bendis_workspace_bender_dir(bendis_dir: &Path, full_cleanup: bool) ->
 
 fn verify_completion(root_dir: &Path) -> Result<()> {
     let mut missing = Vec::new();
+    let lock_path = root_dir.join("Bender.lock");
 
     // Check required files
     if !root_dir.join("Bender.yml").exists() {
@@ -2071,10 +2077,20 @@ fn verify_completion(root_dir: &Path) -> Result<()> {
     if !root_dir.join(".bender.yml").exists() {
         missing.push(".bender.yml");
     }
-    if !root_dir.join("Bender.lock").exists() {
+    if !lock_path.exists() {
         missing.push("Bender.lock");
     }
-    if !root_dir.join(".bender").exists() {
+    let checkout_required = if lock_path.is_file() {
+        let lock: CompletionLock = serde_yaml::from_slice(
+            &fs::read(&lock_path)
+                .with_context(|| format!("Failed to read {}", lock_path.display()))?,
+        )
+        .with_context(|| format!("Failed to parse {}", lock_path.display()))?;
+        !lock.packages.is_empty()
+    } else {
+        true
+    };
+    if checkout_required && !root_dir.join(".bender").exists() {
         missing.push(".bender/");
     }
 

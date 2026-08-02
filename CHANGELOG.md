@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.3 - 08-01-2026
+### Added
+- Activate the Project-Local Input Set for dependency updates, candidate construction, hardening, mirroring, update summaries, and workspace ignore management.
+- Add deterministic content digests, concurrent-input detection, atomic mirror activation, rollback, and interrupted-update recovery.
+- Add explicit confirmation for destructive workspace reinitialization and `bendis init --force` for non-interactive replacement.
+
+### Changed
+- Require Bender `>=0.32.1,<0.33.0` for updates so the executable matches the embedded Bender 0.32 schema line.
+- Manage only a delimited block in `bendis_workspace/.gitignore`, preserve user rules, remove owned stale mirrors, and stop editing the project-root `.gitignore`.
+- Derive all mirrored entries from authoritative Bender inputs instead of defaulting to `hw/` and `target/`.
+- Limit `bendis update --hard` to the `heris-soc` project root.
+
+### Fixed
+- Preserve ordinary permission bits while excluding tool metadata from mirrors, reject unsafe workspace symlinks, and replace active files without mutating external hard links.
+- Recover a committed update without rolling back only its configuration or mirror half when cleanup was interrupted.
+- Accept an absent optional authoritative `.bender.yml` without recreating it in `bendis_workspace/`.
+- Accept an empty dependency graph when Bender correctly produces no `.bender/` checkout directory.
+
 ## 0.6.2 - 08-01-2026
 ### Added
 - Add read-only `bendis local-inputs` human output and JSON schema v1 with input origins.

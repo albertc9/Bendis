@@ -149,6 +149,24 @@ fi
         fs::set_permissions(executable, permissions).unwrap();
     }
 
+    fn install_empty_graph_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+if [ "${1:-}" = "-d" ]; then
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
     fn install_recording_bender(fixture: &Fixture) {
         let executable = fixture.base.join("bin/bender");
         write(
@@ -1010,14 +1028,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
-    fn release_reports_version_0_6_2() {
+    fn release_reports_version_0_6_3() {
         let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
             .arg("--version")
             .output()
             .unwrap();
 
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.2\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.3\n");
     }
 
     #[test]
@@ -1071,6 +1089,35 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         );
         assert!(!project.join("bendis_workspace/.bender.yml").exists());
         assert_eq!(fs::read_to_string(project.join(".bender.yml")).unwrap(), "");
+    }
+
+    #[test]
+    fn update_accepts_an_empty_dependency_graph_without_a_bender_directory() {
+        let fixture = Fixture::new("empty-dependency-graph");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_empty_graph_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("Bender.lock")).unwrap(),
+            "packages: {}\n"
+        );
+        assert!(!project.join(".bender").exists());
     }
 
     #[test]
