@@ -40,7 +40,7 @@ A patch tool for Bender to work better in the HERIS project.
 cargo install bendis
 ```
 
-Bendis 0.6.3 requires Rust 1.89 or newer to build and Git in `PATH`.
+Bendis 0.6.4 requires Rust 1.89 or newer to build and Git in `PATH`.
 Dependency updates require Bender 0.32.1 or newer on the 0.32 release line;
 Bender 0.33 and later are rejected until the embedded schema is updated.
 Git LFS 3.5.1 or newer is required only when the selected dependency graph uses

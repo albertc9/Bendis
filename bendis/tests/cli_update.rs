@@ -1062,14 +1062,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
-    fn release_reports_version_0_6_3() {
+    fn release_reports_version_0_6_4() {
         let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
             .arg("--version")
             .output()
             .unwrap();
 
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.3\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.4\n");
     }
 
     #[test]

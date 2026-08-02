@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 
 ## Unreleased
+### Changed
+- Replace the initialization banner with a concise result and next action.
+- Use restrained recovery messages that avoid internal transaction terminology.
+
+### Fixed
+- Report a missing workspace without a duplicated error prefix.
 
 ## 0.6.3 - 08-01-2026
 ### Added
