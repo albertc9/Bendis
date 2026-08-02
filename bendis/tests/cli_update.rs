@@ -891,6 +891,22 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
+    fn update_reports_a_missing_workspace_without_a_duplicate_error_prefix() {
+        let fixture = Fixture::new("missing-workspace");
+        fs::create_dir_all(fixture.project()).unwrap();
+        install_fake_bender(&fixture);
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Error: bendis_workspace directory not found\n\
+             run `bendis init` first to initialize the project\n"
+        );
+    }
+
+    #[test]
     fn init_creates_the_default_source_policy() {
         let fixture = Fixture::new("init-source-policy");
         let project = fixture.project();
@@ -911,6 +927,24 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
              from = \"github.com/pulp-platform/\"\n\
              to = \"git@code.ihep.ac.cn:heris/heris-platform/\"\n"
         );
+    }
+
+    #[test]
+    fn init_reports_a_concise_success_summary() {
+        let fixture = Fixture::new("init-concise-output");
+        fs::create_dir_all(fixture.project()).unwrap();
+
+        let output = fixture.run_bendis(&["init"]);
+
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            concat!(
+                "Initialized bendis_workspace/\n",
+                "Next: edit bendis_workspace/Bender.yml, then run `bendis update`.\n"
+            )
+        );
+        assert!(output.stderr.is_empty());
     }
 
     #[test]
@@ -1028,14 +1062,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
     }
 
     #[test]
-    fn release_reports_version_0_6_3() {
+    fn release_reports_version_0_6_4() {
         let output = Command::new(env!("CARGO_BIN_EXE_bendis"))
             .arg("--version")
             .output()
             .unwrap();
 
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.3\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "bendis 0.6.4\n");
     }
 
     #[test]
@@ -2763,8 +2797,19 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
 
         install_failing_candidate_bender(&fixture);
         let recovery = fixture.run_bendis(&["update"]);
+        let recovery_stdout = String::from_utf8_lossy(&recovery.stdout);
 
         assert!(!recovery.status.success());
+        assert!(
+            recovery_stdout.contains("Recovered files from an interrupted update\n"),
+            "unexpected recovery output: {recovery_stdout}"
+        );
+        assert!(
+            recovery_stdout.contains("Removed 1 incomplete update workspace\n"),
+            "unexpected recovery output: {recovery_stdout}"
+        );
+        assert!(!recovery_stdout.contains("transaction"));
+        assert!(!recovery_stdout.contains("candidate"));
         assert_eq!(
             fs::read_to_string(project.join("Bender.yml")).unwrap(),
             root_bender
@@ -2850,8 +2895,14 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
         install_failing_candidate_bender(&fixture);
 
         let output = fixture.run_bendis(&["update"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
 
         assert!(!output.status.success());
+        assert!(
+            stdout.contains("Completed cleanup from a previous update\n"),
+            "unexpected recovery output: {stdout}"
+        );
+        assert!(!stdout.contains("transaction"));
         assert_eq!(
             fs::read_to_string(project.join("Bender.yml")).unwrap(),
             committed_bender

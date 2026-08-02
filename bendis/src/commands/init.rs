@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use colored::Colorize;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -47,34 +46,14 @@ pub fn run(force: bool) -> Result<()> {
         }
     }
 
-    println!("{}", "Initializing Bendis project...".bold().green());
     if workspace_exists {
         reinitialize_workspace(bendis_dir)?;
     } else if let Err(error) = create_workspace(bendis_dir) {
         let _ = fs::remove_dir_all(bendis_dir);
         return Err(error);
     }
-    println!("  {} Created bendis_workspace/ directory", "✓".green());
-    println!(
-        "  {} Created blank bendis_workspace/Bender.yml",
-        "✓".green()
-    );
-    println!(
-        "  {} Created blank bendis_workspace/.bender.yml",
-        "✓".green()
-    );
-    println!(
-        "  {} Created bendis_workspace/source-policy.toml",
-        "✓".green()
-    );
-    println!("  {} Created bendis_workspace/.gitignore", "✓".green());
-
-    println!("\n{}", "Bendis initialized successfully!".bold().green());
-    println!(
-        "\nNext steps:\n  1. Edit {} with your dependencies\n  2. Run {} to update",
-        "bendis_workspace/Bender.yml".yellow(),
-        "bendis update".cyan().bold()
-    );
+    println!("Initialized bendis_workspace/");
+    println!("Next: edit bendis_workspace/Bender.yml, then run `bendis update`.");
 
     Ok(())
 }

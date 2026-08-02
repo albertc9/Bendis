@@ -6,7 +6,6 @@ mod utils;
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use utils::config::BendisConfig;
-use utils::welcome;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -66,25 +65,11 @@ fn main() -> Result<()> {
     }
 
     let mut config = BendisConfig::load()?;
-    let is_first_run = config.first_run == 1;
     let current_version = VERSION;
-    let stored_version = config.version.as_str();
-    let is_version_changed = !stored_version.is_empty() && stored_version != current_version;
-
-    // Determine if we should show welcome message
-    let should_show_welcome = is_first_run || is_version_changed;
-
-    // Show welcome message for first run or version update (non-version commands)
-    if should_show_welcome {
-        if is_version_changed {
-            welcome::show_welcome_with_version(Some(stored_version));
-        } else {
-            welcome::show_welcome();
-        }
+    if config.first_run == 1 || config.version != current_version {
         config.first_run = 0;
         config.version = current_version.to_string();
         config.save()?;
-        welcome::show_separator();
     }
 
     match cli.command {
