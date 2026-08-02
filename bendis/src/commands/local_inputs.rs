@@ -34,15 +34,15 @@ struct LocalInputsOutput {
 }
 
 #[derive(Serialize)]
-struct LocalInput {
-    path: String,
-    kind: LocalInputKind,
+pub(crate) struct LocalInput {
+    pub(crate) path: String,
+    pub(crate) kind: LocalInputKind,
     origins: Vec<InputOrigin>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
-enum LocalInputKind {
+pub(crate) enum LocalInputKind {
     File,
     Directory,
 }
@@ -92,9 +92,32 @@ struct FileSnapshot {
 }
 
 pub fn run(json: bool) -> Result<()> {
+    let inputs = recognize(Path::new("."))?;
+
+    let mut rendered = Vec::new();
+    if json {
+        let output = LocalInputsOutput {
+            schema_version: 1,
+            active_for_update: true,
+            inputs,
+        };
+        serde_json::to_writer_pretty(&mut rendered, &output)
+            .context("Failed to write local-inputs JSON output")?;
+        writeln!(rendered).context("Failed to finish local-inputs JSON output")?;
+    } else {
+        write_human_output(&mut rendered, &inputs)?;
+    }
+    let stdout = io::stdout();
+    stdout
+        .lock()
+        .write_all(&rendered)
+        .context("Failed to publish local-inputs output")?;
+    Ok(())
+}
+
+pub(crate) fn recognize(project_root: &Path) -> Result<Vec<LocalInput>> {
     BENDER_DIAGNOSTICS.call_once(|| Diagnostics::init(HashSet::new()));
 
-    let project_root = Path::new(".");
     validate_authoritative_workspace(project_root)?;
     let workspace_path = project_root.join("bendis_workspace");
     let workspace_identity = path_identity(&workspace_path)?;
@@ -135,33 +158,12 @@ pub fn run(json: bool) -> Result<()> {
         &[manifest_snapshot, config_snapshot],
     )?;
 
-    let mut rendered = Vec::new();
-    if json {
-        let output = LocalInputsOutput {
-            schema_version: 1,
-            active_for_update: false,
-            inputs,
-        };
-        serde_json::to_writer_pretty(&mut rendered, &output)
-            .context("Failed to write local-inputs JSON output")?;
-        writeln!(rendered).context("Failed to finish local-inputs JSON output")?;
-    } else {
-        write_human_output(&mut rendered, &inputs)?;
-    }
-    let stdout = io::stdout();
-    stdout
-        .lock()
-        .write_all(&rendered)
-        .context("Failed to publish local-inputs output")?;
-    Ok(())
+    Ok(inputs)
 }
 
 fn write_human_output(writer: &mut impl Write, inputs: &[LocalInput]) -> Result<()> {
-    writeln!(
-        writer,
-        "Project-local inputs (preview only; inactive for update):"
-    )
-    .context("Failed to write local-inputs output")?;
+    writeln!(writer, "Project-local inputs (active for update):")
+        .context("Failed to write local-inputs output")?;
     if inputs.is_empty() {
         writeln!(writer, "  (none)").context("Failed to finish local-inputs output")?;
         return Ok(());

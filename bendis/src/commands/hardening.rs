@@ -14,8 +14,6 @@ const GENERATED_ENTRIES: &[&str] = &[
     "Bender.yml",
     ".bender.yml",
     "Bender.lock",
-    "hw",
-    "target",
     ".aegis",
 ];
 const PROTECTED_AEGIS_ENTRIES: &[&str] = &[
@@ -54,19 +52,28 @@ pub struct HardeningResult {
     pub changed_files: Vec<String>,
 }
 
-pub fn run(root: &Path, git_gate: &GitGateEnvironment) -> Result<HardeningResult> {
-    run_with_bender_and_gate(root, Path::new("bender"), Some(git_gate))
+pub fn run(
+    root: &Path,
+    git_gate: &GitGateEnvironment,
+    input_paths: &[String],
+) -> Result<HardeningResult> {
+    run_with_bender_and_gate(root, Path::new("bender"), Some(git_gate), input_paths)
 }
 
 #[cfg(test)]
-pub fn run_with_bender(root: &Path, bender: &Path) -> Result<HardeningResult> {
-    run_with_bender_and_gate(root, bender, None)
+pub fn run_with_bender(
+    root: &Path,
+    bender: &Path,
+    input_paths: &[String],
+) -> Result<HardeningResult> {
+    run_with_bender_and_gate(root, bender, None, input_paths)
 }
 
 fn run_with_bender_and_gate(
     root: &Path,
     bender: &Path,
     git_gate: Option<&GitGateEnvironment>,
+    input_paths: &[String],
 ) -> Result<HardeningResult> {
     let root = root
         .canonicalize()
@@ -76,7 +83,7 @@ fn run_with_bender_and_gate(
         .context("project root has no parent directory")?
         .join("aegisrtl");
 
-    prepare_workspace(&root, &aegis)?;
+    prepare_workspace(&root, &aegis, input_paths)?;
     materialize_aegis_checkouts(bender, &root, &aegis, git_gate)?;
 
     let smoke = template_json(
@@ -89,7 +96,7 @@ fn run_with_bender_and_gate(
     let tcl = aegis.join("target/fpga/kcu105/tcl/run.tcl");
     let manifest = build_manifest(&aegis, &smoke, &fpga, &tcl)?;
     let result = execute_hardener(&aegis, &manifest)?;
-    activate_local_configs(&aegis, &root)?;
+    activate_local_configs(&aegis, &root, input_paths)?;
 
     let build_config = root.join("build/questasim/.build-config");
     if build_config.exists() {
@@ -502,7 +509,7 @@ fn insert_input(
         });
 }
 
-pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
+pub fn prepare_workspace(root: &Path, aegis: &Path, input_paths: &[String]) -> Result<Vec<String>> {
     if !root.is_dir() {
         bail!("project root does not exist: {}", root.display());
     }
@@ -520,13 +527,12 @@ pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
         bail!("project root and AegisRTL directory must be different");
     }
 
-    let local_dirs = local_directory_set(&root.join("Bender.lock"))?;
     for entry in GENERATED_ENTRIES {
         remove_generated_entry(&aegis, entry)?;
     }
-    for entry in &local_dirs {
+    for entry in input_paths {
         if PROTECTED_AEGIS_ENTRIES.contains(&entry.as_str()) {
-            bail!("local dependency directory conflicts with AegisRTL tool content: {entry}");
+            bail!("project-local input conflicts with AegisRTL tool content: {entry}");
         }
         remove_generated_entry(&aegis, entry)?;
     }
@@ -536,14 +542,16 @@ pub fn prepare_workspace(root: &Path, aegis: &Path) -> Result<Vec<String>> {
     copy_file(&root.join(".bender.yml"), &aegis.join(".bender.yml"))?;
     copy_file(&root.join("Bender.lock"), &aegis.join("Bender.lock"))?;
 
-    for name in &local_dirs {
+    for name in input_paths {
         let source = root.join(name);
-        if source.exists() {
+        if source.is_dir() {
             copy_dir_recursive(&source, &aegis.join(name))?;
+        } else if source.is_file() {
+            copy_file(&source, &aegis.join(name))?;
         }
     }
 
-    Ok(local_dirs.into_iter().collect())
+    Ok(input_paths.to_vec())
 }
 
 fn seed_missing_databases(root: &Path, aegis: &Path) -> Result<()> {
@@ -569,7 +577,7 @@ fn seed_missing_databases(root: &Path, aegis: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
+pub fn activate_local_configs(aegis: &Path, root: &Path, input_paths: &[String]) -> Result<()> {
     let lock_path = aegis.join("Bender.lock");
     let lock_content = fs::read_to_string(&lock_path)
         .with_context(|| format!("failed to read {}", lock_path.display()))?;
@@ -582,10 +590,7 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
         .context("failed to preserve source Bender.lock")?;
 
     let checkout_paths = checkout_paths_by_package(aegis)?;
-    let LockSources {
-        git_urls,
-        local_dirs,
-    } = lock_sources(&lock)?;
+    let git_urls = lock_sources(&lock)?;
     let prefix = format!(
         "../{}",
         aegis
@@ -606,7 +611,8 @@ pub fn activate_local_configs(aegis: &Path, root: &Path) -> Result<()> {
     let override_path = aegis.join(".bender.yml");
     let mut bender: Value = serde_yaml::from_str(&fs::read_to_string(&bender_path)?)?;
     let mut overrides: Value = serde_yaml::from_str(&fs::read_to_string(&override_path)?)?;
-    rewrite_root_paths(&mut bender, &local_dirs, &prefix);
+    let input_paths = input_paths.iter().cloned().collect();
+    rewrite_root_paths(&mut bender, &input_paths, &prefix);
     replace_with_complete_local_overrides(&mut overrides, &lock, &checkout_paths, &prefix)?;
 
     let bender_output = serde_yaml::to_string(&bender)?;
@@ -756,14 +762,8 @@ fn root_checkouts_are_clean_and_complete(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-struct LockSources {
-    git_urls: BTreeMap<String, String>,
-    local_dirs: BTreeSet<String>,
-}
-
-fn lock_sources(lock: &Value) -> Result<LockSources> {
+fn lock_sources(lock: &Value) -> Result<BTreeMap<String, String>> {
     let mut git_urls = BTreeMap::new();
-    let mut local_dirs = BTreeSet::from(["hw".to_string(), "target".to_string()]);
     if let Some(packages) = lock.get("packages").and_then(Value::as_mapping) {
         for (name, package) in packages {
             let name = name
@@ -774,15 +774,10 @@ fn lock_sources(lock: &Value) -> Result<LockSources> {
                 .context("package source missing in Bender.lock")?;
             if let Some(url) = source.get("Git").and_then(Value::as_str) {
                 git_urls.insert(name.to_string(), url.to_string());
-            } else if let Some(path) = source.get("Path").and_then(Value::as_str) {
-                local_dirs.insert(top_level_directory(path)?);
             }
         }
     }
-    Ok(LockSources {
-        git_urls,
-        local_dirs,
-    })
+    Ok(git_urls)
 }
 
 fn replace_with_complete_local_overrides(
@@ -855,39 +850,6 @@ fn rewrite_path_values(value: &mut Value, local_dirs: &BTreeSet<String>, prefix:
             }
         }
         _ => {}
-    }
-}
-
-fn local_directory_set(lock_path: &Path) -> Result<BTreeSet<String>> {
-    let content = fs::read_to_string(lock_path)
-        .with_context(|| format!("failed to read {}", lock_path.display()))?;
-    let lock: Value = serde_yaml::from_str(&content)
-        .with_context(|| format!("failed to parse {}", lock_path.display()))?;
-    let mut dirs = BTreeSet::from(["hw".to_string(), "target".to_string()]);
-
-    if let Some(packages) = lock.get("packages").and_then(Value::as_mapping) {
-        for package in packages.values() {
-            let path = package
-                .get("source")
-                .and_then(|source| source.get("Path"))
-                .and_then(Value::as_str);
-            if let Some(path) = path {
-                dirs.insert(top_level_directory(path)?);
-            }
-        }
-    }
-
-    Ok(dirs)
-}
-
-fn top_level_directory(value: &str) -> Result<String> {
-    let path = Path::new(value);
-    if path.is_absolute() {
-        bail!("local dependency path must be relative: {value}");
-    }
-    match path.components().next() {
-        Some(Component::Normal(name)) => Ok(name.to_string_lossy().into_owned()),
-        _ => bail!("invalid local dependency path: {value}"),
     }
 }
 
@@ -1004,7 +966,8 @@ mod tests {
         fs::write(aegis.join("sw/runtime/stale.S"), "stale\n").unwrap();
         fs::write(aegis.join("Bender.lock"), "stale\n").unwrap();
 
-        let copied = prepare_workspace(&root, &aegis).unwrap();
+        let input_paths = vec!["hw".to_string(), "sw".to_string(), "target".to_string()];
+        let copied = prepare_workspace(&root, &aegis, &input_paths).unwrap();
 
         assert_eq!(copied, vec!["hw", "sw", "target"]);
         assert_eq!(
@@ -1045,7 +1008,9 @@ mod tests {
         .unwrap();
         fs::write(aegis.join("scripts/harden.sh"), "#!/bin/sh\n").unwrap();
 
-        let error = prepare_workspace(&root, &aegis).unwrap_err().to_string();
+        let error = prepare_workspace(&root, &aegis, &["scripts".to_string()])
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("conflicts with AegisRTL tool content: scripts"));
         assert!(aegis.join("scripts/harden.sh").is_file());
@@ -1295,7 +1260,7 @@ mod tests {
         )
         .unwrap();
 
-        activate_local_configs(&aegis, &root).unwrap();
+        activate_local_configs(&aegis, &root, &["hw".to_string()]).unwrap();
 
         let root_bender = fs::read_to_string(root.join("Bender.yml")).unwrap();
         let root_override = fs::read_to_string(root.join(".bender.yml")).unwrap();
@@ -1419,7 +1384,8 @@ fi
         permissions.set_mode(0o755);
         fs::set_permissions(&bin, permissions).unwrap();
 
-        let result = run_with_bender(&root, &bin).unwrap();
+        let result =
+            run_with_bender(&root, &bin, &["hw".to_string(), "target".to_string()]).unwrap();
 
         assert_eq!(result.status, HardeningStatus::Skipped);
         let calls = fs::read_to_string(&log).unwrap();

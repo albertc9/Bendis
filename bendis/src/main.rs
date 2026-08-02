@@ -29,7 +29,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Initialize bendis project structure
-    Init,
+    Init {
+        /// Replace an existing bendis_workspace without an interactive prompt
+        #[arg(long)]
+        force: bool,
+    },
     /// Update dependencies with URL conversion
     Update {
         /// Prepare and activate RTL through AegisRTL after updating dependencies
@@ -38,9 +42,9 @@ enum Commands {
     },
     /// Edit bendis configuration file
     Config,
-    /// Preview project-local inputs recognized from the authoritative Bender configuration
+    /// Show project-local inputs recognized from the authoritative Bender configuration
     #[command(
-        long_about = "Preview project-local inputs recognized from bendis_workspace/Bender.yml and the optional bendis_workspace/.bender.yml.\n\nMachine-local Bender.local configuration is excluded, so this preview may differ from native Bender commands. The result is inactive for update until Bendis 0.6.3."
+        long_about = "Show project-local inputs recognized from bendis_workspace/Bender.yml and the optional bendis_workspace/.bender.yml.\n\nBendis update uses this same set for workspace mirroring. Machine-local Bender.local configuration is excluded, so the result may differ from native Bender commands."
     )]
     LocalInputs {
         /// Emit stable machine-readable JSON
@@ -84,8 +88,8 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(Commands::Init) => {
-            commands::init::run()?;
+        Some(Commands::Init { force }) => {
+            commands::init::run(force)?;
         }
         Some(Commands::Update { hard }) => {
             commands::update::run(hard)?;

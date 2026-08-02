@@ -79,7 +79,7 @@ fn input_paths(json: &serde_json::Value) -> Vec<&str> {
 }
 
 #[test]
-fn json_reports_an_empty_inactive_preview_without_writing_state() {
+fn json_reports_an_empty_active_input_set_without_writing_state() {
     let fixture = Fixture::new("empty-json");
     let manifest = "package:\n  name: empty_project\n";
     fixture.write("bendis_workspace/Bender.yml", manifest);
@@ -93,7 +93,7 @@ fn json_reports_an_empty_inactive_preview_without_writing_state() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be UTF-8"),
-        "{\n  \"schema_version\": 1,\n  \"active_for_update\": false,\n  \"inputs\": []\n}\n"
+        "{\n  \"schema_version\": 1,\n  \"active_for_update\": true,\n  \"inputs\": []\n}\n"
     );
     assert!(output.stderr.is_empty());
     assert_eq!(
@@ -110,7 +110,7 @@ fn json_reports_an_empty_inactive_preview_without_writing_state() {
 }
 
 #[test]
-fn human_output_reports_an_empty_preview_without_writing_state() {
+fn human_output_reports_an_empty_active_input_set_without_writing_state() {
     let fixture = Fixture::new("empty-human");
     fixture.write(
         "bendis_workspace/Bender.yml",
@@ -126,10 +126,7 @@ fn human_output_reports_an_empty_preview_without_writing_state() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be UTF-8"),
-        concat!(
-            "Project-local inputs (preview only; inactive for update):\n",
-            "  (none)\n"
-        )
+        concat!("Project-local inputs (active for update):\n", "  (none)\n")
     );
     assert!(output.stderr.is_empty());
     assert!(!fixture.base.join("home").exists());
@@ -163,7 +160,7 @@ fn human_output_lists_files_directories_and_origins_as_plain_text() {
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be UTF-8"),
         concat!(
-            "Project-local inputs (preview only; inactive for update):\n",
+            "Project-local inputs (active for update):\n",
             "directory  rtl/\n",
             "  config  bendis_workspace/Bender.yml:sources[0].files[0] = rtl/core.sv\n",
             "file       top.sv\n",
@@ -353,7 +350,7 @@ fn local_inputs_usage_errors_exit_with_status_two() {
 }
 
 #[test]
-fn local_inputs_help_explains_the_preview_boundary() {
+fn local_inputs_help_explains_the_active_update_boundary() {
     let fixture = Fixture::new("local-inputs-help");
 
     let output = fixture.run(&["local-inputs", "--help"]);
@@ -366,8 +363,11 @@ fn local_inputs_help_explains_the_preview_boundary() {
         stdout.to_ascii_lowercase().contains("machine-local"),
         "stdout: {stdout}"
     );
-    assert!(stdout.contains("inactive for update"), "stdout: {stdout}");
-    assert!(stdout.contains("0.6.3"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("update uses this same set"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("workspace mirroring"), "stdout: {stdout}");
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn json_groups_source_files_into_ordered_top_level_inputs_with_origins() {
         concat!(
             "{\n",
             "  \"schema_version\": 1,\n",
-            "  \"active_for_update\": false,\n",
+            "  \"active_for_update\": true,\n",
             "  \"inputs\": [\n",
             "    {\n",
             "      \"path\": \"rtl\",\n",
