@@ -109,6 +109,123 @@ mod unix {
         fs::write(path, content).unwrap();
     }
 
+    fn run_git(cwd: &Path, arguments: &[&str]) -> Output {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Bendis Test",
+                "-c",
+                "user.email=bendis@example.invalid",
+            ])
+            .args(arguments)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            arguments,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn install_incomplete_submodule_recovery_bender(fixture: &Fixture) {
+        let executable = fixture.base.join("bin/bender");
+        write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then printf 'bender 0.32.1\n'; exit 0; fi
+if [ "${1:-}" = "config" ]; then printf '{"db_dir":"%s","git":"git"}\n' "${BENDER_DB_DIR:-}"; exit 0; fi
+if [ "${1:-}" = "-d" ]; then
+  printf 'packages: {}\n' > ./bendis_workspace/Bender.lock
+  exit 0
+fi
+checkout=.bender/git/checkouts/hwpe-mac-engine-test
+if [ -e "$checkout" ]; then exit 0; fi
+mkdir -p .bender/git/checkouts
+if [ "${1:-}" = "--local" ]; then
+  cp -R "$BENDIS_PROJECT_ROOT/test-fixtures/incomplete/." "$checkout"
+elif [ "${1:-}" = "checkout" ]; then
+  cp -R "$BENDIS_PROJECT_ROOT/test-fixtures/complete/." "$checkout"
+fi
+"#,
+        );
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).unwrap();
+    }
+
+    fn prepare_submodule_checkout_templates(fixture: &Fixture) {
+        let project = fixture.project();
+        let fixtures = project.join("test-fixtures");
+        let submodule = fixtures.join("hwpe-ctrl-origin");
+        let complete = fixtures.join("complete");
+        let incomplete = fixtures.join("incomplete");
+        fs::create_dir_all(&submodule).unwrap();
+        run_git(&submodule, &["init", "-q"]);
+        write(submodule.join("core.txt"), "initialized\n");
+        run_git(&submodule, &["add", "core.txt"]);
+        run_git(&submodule, &["commit", "-qm", "initial submodule"]);
+
+        fs::create_dir_all(&complete).unwrap();
+        run_git(&complete, &["init", "-q"]);
+        run_git(
+            &complete,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@code.ihep.ac.cn:heris/heris-platform/hwpe-mac-engine.git",
+            ],
+        );
+        write(complete.join("README.md"), "dependency checkout\n");
+        run_git(&complete, &["add", "README.md"]);
+        run_git(&complete, &["commit", "-qm", "initial dependency"]);
+        run_git(
+            &complete,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                submodule.to_str().unwrap(),
+                "ips/hwpe-ctrl",
+            ],
+        );
+        write(
+            complete.join(".gitmodules"),
+            "[submodule \"ips/hwpe-ctrl\"]\n\
+             \tpath = ips/hwpe-ctrl\n\
+             \turl = git@code.ihep.ac.cn:heris/heris-platform/hwpe-ctrl.git\n",
+        );
+        run_git(
+            &complete.join("ips/hwpe-ctrl"),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@code.ihep.ac.cn:heris/heris-platform/hwpe-ctrl.git",
+            ],
+        );
+        run_git(&complete, &["add", ".gitmodules", "ips/hwpe-ctrl"]);
+        run_git(&complete, &["commit", "-qm", "add hwpe-ctrl submodule"]);
+
+        run_git(
+            &fixtures,
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                "--no-recurse-submodules",
+                complete.to_str().unwrap(),
+                incomplete.to_str().unwrap(),
+            ],
+        );
+    }
+
     fn fixture_path(fixture: &Fixture) -> std::ffi::OsString {
         let mut paths = vec![fixture.base.join("bin")];
         if let Some(existing) = std::env::var_os("PATH") {
@@ -1152,6 +1269,66 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
             "packages: {}\n"
         );
         assert!(!project.join(".bender").exists());
+    }
+
+    #[test]
+    fn update_recovers_an_active_checkout_with_uninitialized_submodules() {
+        let fixture = Fixture::new("recover-active-submodules");
+        let project = fixture.project();
+        install_source_policy(&fixture);
+        prepare_submodule_checkout_templates(&fixture);
+        write(
+            project.join("bendis_workspace/Bender.yml"),
+            "package:\n  name: root\n",
+        );
+        write(
+            project.join("bendis_workspace/.bender.yml"),
+            "overrides: {}\n",
+        );
+        install_incomplete_submodule_recovery_bender(&fixture);
+
+        let checkouts = project.join(".bender/git/checkouts");
+        fs::create_dir_all(&checkouts).unwrap();
+        run_git(
+            &checkouts,
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                "--no-recurse-submodules",
+                project.join("test-fixtures/incomplete").to_str().unwrap(),
+                "hwpe-mac-engine-test",
+            ],
+        );
+        write(
+            checkouts.join("unrelated-complete/sentinel"),
+            "preserve complete cache\n",
+        );
+
+        let output = fixture.run_bendis(&["update"]);
+
+        assert!(
+            output.status.success(),
+            "update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dependency = checkouts.join("hwpe-mac-engine-test");
+        let status = run_git(&dependency, &["submodule", "status", "--recursive"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout)
+                .lines()
+                .all(|line| line.starts_with(' ')),
+            "submodule remained incomplete: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(dependency.join("ips/hwpe-ctrl/core.txt")).unwrap(),
+            "initialized\n"
+        );
+        assert_eq!(
+            fs::read_to_string(checkouts.join("unrelated-complete/sentinel")).unwrap(),
+            "preserve complete cache\n"
+        );
     }
 
     #[test]
