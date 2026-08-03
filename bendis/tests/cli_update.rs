@@ -1309,7 +1309,8 @@ printf '{"status":"complete"}\n' > .aegis/aegisrtl-report.json
 
         assert!(
             output.status.success(),
-            "update failed: {}",
+            "update failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         let dependency = checkouts.join("hwpe-mac-engine-test");

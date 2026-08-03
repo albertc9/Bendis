@@ -1967,7 +1967,8 @@ fn run_bender_checkout_in_root_with_gate(
     let local = local
         .output()
         .context("Failed to run bender. Is bender installed and in PATH?")?;
-    if local.status.success() && incomplete_checkout_submodule(root_dir, git_gate)?.is_none() {
+    let incomplete = incomplete_checkout_submodule(root_dir, git_gate)?;
+    if local.status.success() && incomplete.is_none() {
         return Ok(());
     }
 
@@ -1982,6 +1983,13 @@ fn run_bender_checkout_in_root_with_gate(
                 )
             })?;
         }
+    } else if let Some((checkout, _)) = &incomplete {
+        fs::remove_dir_all(checkout).with_context(|| {
+            format!(
+                "Failed to discard incomplete dependency checkout: {}",
+                checkout.display()
+            )
+        })?;
     }
     let mut remote = Command::new(bender);
     remote.arg("checkout").current_dir(root_dir);
@@ -1996,7 +2004,7 @@ fn run_bender_checkout_in_root_with_gate(
         eprint!("{}", String::from_utf8_lossy(&remote.stderr));
         bail!("bender checkout failed in root directory");
     }
-    if let Some(detail) = incomplete_checkout_submodule(root_dir, git_gate)? {
+    if let Some((_, detail)) = incomplete_checkout_submodule(root_dir, git_gate)? {
         bail!("bender checkout did not produce complete dependency submodules: {detail}");
     }
     Ok(())
@@ -2005,7 +2013,7 @@ fn run_bender_checkout_in_root_with_gate(
 fn incomplete_checkout_submodule(
     root_dir: &Path,
     git_gate: Option<&GitGateEnvironment>,
-) -> Result<Option<String>> {
+) -> Result<Option<(PathBuf, String)>> {
     let checkouts = root_dir.join(".bender/git/checkouts");
     if !checkouts.is_dir() {
         return Ok(None);
@@ -2030,10 +2038,11 @@ fn incomplete_checkout_submodule(
         let package = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("<unknown>");
+            .unwrap_or("<unknown>")
+            .to_owned();
         if !submodules.status.success() {
             let detail = String::from_utf8_lossy(&submodules.stderr);
-            return Ok(Some(format!("{package}: {}", detail.trim())));
+            return Ok(Some((path, format!("{package}: {}", detail.trim()))));
         }
         if let Some(line) = submodules
             .stdout
@@ -2041,9 +2050,9 @@ fn incomplete_checkout_submodule(
             .filter(|line| !line.is_empty())
             .find(|line| line.first() != Some(&b' '))
         {
-            return Ok(Some(format!(
-                "{package}: {}",
-                String::from_utf8_lossy(line)
+            return Ok(Some((
+                path,
+                format!("{package}: {}", String::from_utf8_lossy(line)),
             )));
         }
     }
