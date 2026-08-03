@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.6.5 - 08-02-2026
+### Fixed
+- Recreate only an incomplete dependency checkout before the remote Bender retry when its Git submodules remain uninitialized, preserving unrelated checkout caches.
+
 ## 0.6.4 - 08-01-2026
 ### Changed
 - Replace the initialization banner with a concise result and next action.

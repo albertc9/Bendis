@@ -40,7 +40,7 @@ A patch tool for Bender to work better in the HERIS project.
 cargo install bendis
 ```
 
-Bendis 0.6.4 requires Rust 1.89 or newer to build and Git in `PATH`.
+Bendis 0.6.5 requires Rust 1.89 or newer to build and Git in `PATH`.
 Dependency updates require Bender 0.32.1 or newer on the 0.32 release line;
 Bender 0.33 and later are rejected until the embedded schema is updated.
 Git LFS 3.5.1 or newer is required only when the selected dependency graph uses
@@ -133,6 +133,9 @@ requires a Bender version with `script template-json` support. If
 `../aegisrtl/scripts/harden.sh` is missing, Bendis reports that hardening was skipped and
 activates the local RTL without hardening. Bendis reuses existing Bender caches and only
 retries checkout with remote access when local dependencies are incomplete.
+If a dependency checkout already matches the locked revision but still has uninitialized
+Git submodules, Bendis recreates only that incomplete checkout before the remote retry and
+preserves unrelated checkout caches.
 Project-local Path entries are normalized in workspace and active lock files before the
 AegisRTL workspace is prepared. Generated dependency overrides are sorted by package name.
 Generated local dependency directories are replaced on each hardening run.
